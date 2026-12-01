@@ -1,6 +1,8 @@
 import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { db } from "./db/client.js";
 import { authorizationRouter } from "./api/authorization.js";
 import { childrenRouter } from "./api/children.js";
@@ -14,6 +16,10 @@ dotenv.config();
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+const uploadsRoot = path.join(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "uploads",
+);
 
 // Middleware
 app.use(
@@ -23,6 +29,7 @@ app.use(
 );
 
 app.use(express.json());
+app.use("/uploads", express.static(uploadsRoot));
 app.use("/api/auth", authorizationRouter);
 app.use("/api/children", childrenRouter);
 app.use("/api/household", householdRouter);

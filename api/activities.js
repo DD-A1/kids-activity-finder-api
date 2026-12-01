@@ -1,8 +1,20 @@
+import { randomUUID } from "node:crypto";
+import { mkdir, unlink, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import express from "express";
 import { db } from "../db/client.js";
 import { authenticateToken } from "../middleware/authenticateToken.js";
 import { requireRank } from "./providers.js";
 import { requireRole } from "../middleware/requireRole.js";
+
+// Files land in the uploads directory next to the api folder
+// (server/uploads when this file is server/api/activities.js).
+const uploadsRoot = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "../uploads",
+);
+const maxImageBytes = 5 * 1024 * 1024;
 
 export const activitiesRouter = express.Router();
 activitiesRouter.use(authenticateToken);
@@ -101,6 +113,7 @@ activitiesRouter.get("/published", async (req, res) => {
   try {
     const result = await db.query(
       `SELECT ${activityColumns},
+              ${activityImageColumns},
               COALESCE((
                 SELECT json_agg(
                   json_build_object(
@@ -223,6 +236,28 @@ const activityColumns = `
   created_at
 `;
 
+// activity_images is activity_media after 003_activities_schedules.sql.
+// One primary row is selected. PENDING stays visible because this slice
+// has no image-review route. REJECTED is left out.
+const activityImageColumns = `
+  (
+    SELECT img.media_url
+    FROM activity_images img
+    WHERE img.activity_id = activities.id
+      AND img.is_primary = TRUE
+      AND img.moderation_status IN ('PENDING', 'APPROVED')
+    LIMIT 1
+  ) AS image_url,
+  (
+    SELECT img.alt_text
+    FROM activity_images img
+    WHERE img.activity_id = activities.id
+      AND img.is_primary = TRUE
+      AND img.moderation_status IN ('PENDING', 'APPROVED')
+    LIMIT 1
+  ) AS image_alt
+`;
+
 const clean = (value) => {
   const text = String(value || "").trim();
   return text ? text : null;
@@ -294,7 +329,8 @@ const readActivity = (body) => {
 activitiesRouter.get("/mine", async (req, res) => {
   try {
     const result = await db.query(
-      `SELECT ${activityColumns}
+      `SELECT ${activityColumns},
+              ${activityImageColumns}
        FROM activities
        WHERE created_by_user_id = $1
        ORDER BY created_at DESC`,
@@ -413,6 +449,351 @@ activitiesRouter.patch("/:id/category", async (req, res) => {
   } catch (error) {
     console.error("Activity category error:", error);
     return res.status(500).json({ error: "Unable to set the category." });
+  }
+});
+
+const imageKinds = [
+  {
+    ext: "jpg",
+    test: (buf) =>
+      buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff,
+  },
+  {
+    ext: "png",
+    test: (buf) =>
+      buf.length >= 8 &&
+      buf[0] === 0x89 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x4e &&
+      buf[3] === 0x47,
+  },
+  {
+    ext: "webp",
+    test: (buf) =>
+      buf.length >= 12 &&
+      buf.toString("ascii", 0, 4) === "RIFF" &&
+      buf.toString("ascii", 8, 12) === "WEBP",
+  },
+];
+
+const readUpload = (req) =>
+  new Promise((resolve, reject) => {
+    const header = String(req.headers["content-type"] || "");
+    const boundaryMatch = header.match(/boundary=(?:"([^"]+)"|([^;]+))/i);
+    if (!boundaryMatch) {
+      reject(
+        Object.assign(new Error("Upload an image file."), { status: 400 }),
+      );
+      return;
+    }
+    const boundary = (boundaryMatch[1] || boundaryMatch[2] || "").trim();
+    if (!boundary) {
+      reject(
+        Object.assign(new Error("Upload an image file."), { status: 400 }),
+      );
+      return;
+    }
+
+    const chunks = [];
+    let received = 0;
+    let settled = false;
+    const fail = (status, message) => {
+      if (settled) return;
+      settled = true;
+      reject(Object.assign(new Error(message), { status }));
+      req.destroy();
+    };
+    const succeed = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+
+    req.on("data", (chunk) => {
+      received += chunk.length;
+      if (received > maxImageBytes + 64 * 1024) {
+        fail(400, "Image must be 5 MB or smaller.");
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("error", () => fail(400, "Unable to read the image."));
+    req.on("end", () => {
+      try {
+        succeed(parseMultipart(Buffer.concat(chunks), boundary));
+      } catch (error) {
+        fail(error.status || 400, error.message || "Upload an image file.");
+      }
+    });
+  });
+
+const parseMultipart = (body, boundary) => {
+  const marker = Buffer.from(`--${boundary}`);
+  const parts = [];
+  let cursor = body.indexOf(marker);
+  if (cursor === -1) {
+    throw Object.assign(new Error("Upload an image file."), { status: 400 });
+  }
+  cursor += marker.length;
+
+  while (cursor < body.length) {
+    if (body[cursor] === 45 && body[cursor + 1] === 45) break;
+    if (body[cursor] === 13 && body[cursor + 1] === 10) cursor += 2;
+    else if (body[cursor] === 10) cursor += 1;
+
+    const next = body.indexOf(marker, cursor);
+    if (next === -1) break;
+    let part = body.subarray(cursor, next);
+    if (
+      part.length >= 2 &&
+      part[part.length - 2] === 13 &&
+      part[part.length - 1] === 10
+    ) {
+      part = part.subarray(0, part.length - 2);
+    } else if (part.length >= 1 && part[part.length - 1] === 10) {
+      part = part.subarray(0, part.length - 1);
+    }
+
+    const headerEnd = part.indexOf(Buffer.from("\r\n\r\n"));
+    const splitAt =
+      headerEnd === -1 ? part.indexOf(Buffer.from("\n\n")) : headerEnd;
+    const separator = headerEnd === -1 ? 2 : 4;
+    if (splitAt !== -1) {
+      const headerText = part.subarray(0, splitAt).toString("utf8");
+      const nameMatch = headerText.match(/name="([^"]+)"/i);
+      const filenameMatch = headerText.match(/filename="([^"]*)"/i);
+      if (nameMatch) {
+        parts.push({
+          name: nameMatch[1],
+          filename: filenameMatch ? filenameMatch[1] : "",
+          content: part.subarray(splitAt + separator),
+        });
+      }
+    }
+    cursor = next + marker.length;
+  }
+  return parts;
+};
+
+const uploadField = (parts, name) => {
+  const part = parts.find((item) => item.name === name && !item.filename);
+  return part ? part.content.toString("utf8").trim() : "";
+};
+
+const removeStoredFile = async (storageKey) => {
+  const key = String(storageKey || "");
+  if (
+    !key.startsWith("activities/") ||
+    key.includes("..") ||
+    key.includes("\\")
+  )
+    return;
+  const absolute = path.resolve(uploadsRoot, ...key.split("/"));
+  if (
+    absolute !== uploadsRoot &&
+    !absolute.startsWith(`${uploadsRoot}${path.sep}`)
+  )
+    return;
+  await unlink(absolute).catch(() => {});
+};
+
+const readImageUrl = (raw) => {
+  const text = String(raw || "").trim();
+  if (!text) return { value: "" };
+  if (text.length > 1500) {
+    return { error: "Image URL must be 1500 characters or less." };
+  }
+  let parsed;
+  try {
+    parsed = new URL(text);
+  } catch {
+    return { error: "Enter a valid image URL." };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { error: "Image URL must start with http:// or https://." };
+  }
+  if (parsed.username || parsed.password) {
+    return { error: "Image URL must not include a username or password." };
+  }
+  return { value: text };
+};
+
+const writeActivityImageRow = async ({
+  activityId,
+  storageKey,
+  mediaUrl,
+  altText,
+}) => {
+  const existing = await db.query(
+    `SELECT id, storage_key
+     FROM activity_images
+     WHERE activity_id = $1
+     ORDER BY is_primary DESC, sort_order, id
+     LIMIT 1`,
+    [activityId],
+  );
+  const saved =
+    existing.rowCount === 0
+      ? await db.query(
+          `INSERT INTO activity_images (
+         activity_id,
+         storage_key,
+         media_url,
+         alt_text,
+         sort_order,
+         is_primary,
+         moderation_status,
+         rights_confirmed_at
+       )
+       VALUES ($1, $2, $3, $4, 0, TRUE, 'PENDING', CURRENT_TIMESTAMP)
+       RETURNING media_url, alt_text, moderation_status`,
+          [activityId, storageKey, mediaUrl, altText || null],
+        )
+      : await db.query(
+          `UPDATE activity_images
+       SET storage_key = $1,
+           media_url = $2,
+           alt_text = $3,
+           is_primary = TRUE,
+           moderation_status = 'PENDING',
+           rights_confirmed_at = CURRENT_TIMESTAMP
+       WHERE id = $4
+       RETURNING media_url, alt_text, moderation_status`,
+          [storageKey, mediaUrl, altText || null, existing.rows[0].id],
+        );
+
+  if (existing.rowCount > 0 && existing.rows[0].storage_key !== storageKey) {
+    await removeStoredFile(existing.rows[0].storage_key);
+  }
+
+  return {
+    created: existing.rowCount === 0,
+    image: saved.rows[0],
+  };
+};
+
+activitiesRouter.post("/:id/image", async (req, res) => {
+  const activityId = readActivityId(req.params.id);
+  if (!activityId) {
+    return res.status(404).json({ error: "Activity was not found." });
+  }
+
+  const declared = Number(req.headers["content-length"] || 0);
+  if (Number.isFinite(declared) && declared > maxImageBytes + 64 * 1024) {
+    return res.status(400).json({ error: "Image must be 5 MB or smaller." });
+  }
+
+  let parts;
+  try {
+    parts = await readUpload(req);
+  } catch (error) {
+    return res.status(error.status || 400).json({
+      error: error.message || "Upload an image file.",
+    });
+  }
+
+  const imagePart = parts.find(
+    (item) => item.name === "image" && item.filename,
+  );
+  const hasFile = Boolean(imagePart && imagePart.content.length > 0);
+  const pasted = readImageUrl(uploadField(parts, "image_url"));
+  if (pasted.error) return res.status(400).json({ error: pasted.error });
+  if (imagePart && imagePart.filename && pasted.value) {
+    return res
+      .status(400)
+      .json({ error: "Choose an image file or paste an image URL, not both." });
+  }
+  if (imagePart && imagePart.filename && !hasFile) {
+    return res.status(400).json({ error: "Choose an image file." });
+  }
+  if (!hasFile && !pasted.value) {
+    return res
+      .status(400)
+      .json({ error: "Choose an image file or paste an image URL." });
+  }
+  if (hasFile && imagePart.content.length > maxImageBytes) {
+    return res.status(400).json({ error: "Image must be 5 MB or smaller." });
+  }
+  const kind = hasFile
+    ? imageKinds.find((item) => item.test(imagePart.content))
+    : null;
+  if (hasFile && !kind) {
+    return res.status(400).json({ error: "Use a JPEG, PNG, or WebP image." });
+  }
+  if (uploadField(parts, "rights_confirmed") !== "true") {
+    return res.status(400).json({
+      error:
+        "Confirm that you have the rights to this image and that it shows no identifiable child.",
+    });
+  }
+  const altText = uploadField(parts, "alt_text");
+  if (altText.length > 500) {
+    return res
+      .status(400)
+      .json({ error: "Alt text must be 500 characters or less." });
+  }
+
+  const relativeKey = hasFile
+    ? `activities/${activityId}/${randomUUID()}.${kind.ext}`
+    : "";
+  const absolutePath = hasFile
+    ? path.resolve(uploadsRoot, ...relativeKey.split("/"))
+    : "";
+  if (hasFile && !absolutePath.startsWith(`${uploadsRoot}${path.sep}`)) {
+    return res.status(400).json({ error: "Unable to store the image." });
+  }
+
+  let stored = false;
+  try {
+    const owned = await db.query(
+      `SELECT a.id
+       FROM activities a
+       JOIN providers p ON p.id = a.provider_id
+       JOIN provider_memberships m ON m.provider_id = p.id
+       WHERE a.id = $1
+         AND p.approval_status = 'APPROVED'
+         AND m.user_id = $2
+         AND m.membership_role = 'OWNER'
+         AND m.membership_status = 'ACTIVE'
+         AND m.revoked_at IS NULL`,
+      [activityId, req.user.id],
+    );
+    if (owned.rowCount === 0) {
+      return res.status(403).json({
+        error:
+          "Only an approved provider can add an image to an activity they own.",
+      });
+    }
+
+    const storageKey = hasFile
+      ? relativeKey
+      : `external/${activityId}/${randomUUID()}`;
+    const mediaUrl = hasFile ? `/uploads/${relativeKey}` : pasted.value;
+    if (hasFile) {
+      await mkdir(path.dirname(absolutePath), { recursive: true });
+      await writeFile(absolutePath, imagePart.content);
+      stored = true;
+    }
+
+    const saved = await writeActivityImageRow({
+      activityId,
+      storageKey,
+      mediaUrl,
+      altText,
+    });
+
+    return res.status(saved.created ? 201 : 200).json({
+      image: {
+        activity_id: activityId,
+        image_url: saved.image.media_url,
+        image_alt: saved.image.alt_text,
+        moderation_status: saved.image.moderation_status,
+      },
+    });
+  } catch (error) {
+    if (stored) await unlink(absolutePath).catch(() => {});
+    console.error("Activity image upload error:", error);
+    return res.status(500).json({ error: "Unable to save the image." });
   }
 });
 
