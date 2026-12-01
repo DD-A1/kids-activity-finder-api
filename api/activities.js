@@ -2,6 +2,7 @@ import express from "express";
 import { db } from "../db/client.js";
 import { authenticateToken } from "../middleware/authenticateToken.js";
 import { requireRank } from "./providers.js";
+import { requireRole } from "../middleware/requireRole.js";
 
 export const activitiesRouter = express.Router();
 activitiesRouter.use(authenticateToken);
@@ -99,7 +100,22 @@ activitiesRouter.get("/published", async (req, res) => {
 
   try {
     const result = await db.query(
-      `SELECT ${activityColumns}
+      `SELECT ${activityColumns},
+              COALESCE((
+                SELECT json_agg(
+                  json_build_object(
+                    'id', r.id,
+                    'rating', r.rating,
+                    'review_text', r.review_text,
+                    'created_at', r.created_at,
+                    'mine', r.user_id = $4
+                  )
+                  ORDER BY r.created_at DESC
+                )
+                FROM reviews r
+                WHERE r.activity_id = activities.id
+                  AND r.status = 'published'
+              ), '[]'::json) AS reviews
        FROM activities
        WHERE publication_status = 'PUBLISHED'
          AND (
@@ -131,7 +147,7 @@ activitiesRouter.get("/published", async (req, res) => {
            )
          )
        ORDER BY published_at DESC NULLS LAST, created_at DESC`,
-      [categoryId, ageMonths, location],
+      [categoryId, ageMonths, location, req.user.id],
     );
     return res.json({ activities: result.rows });
   } catch (error) {
@@ -450,6 +466,185 @@ activitiesRouter.patch(
       return res.status(500).json({
         error: error.message || "Unable to review the activity.",
       });
+    }
+  },
+);
+
+const readParentReview = (body) => {
+  const rating = Number(body.rating);
+  const reviewText = String(body.review_text || "").trim();
+  if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+    return { error: "Choose a rating from 1 to 5." };
+  }
+  if (!reviewText) return { error: "Write a short comment." };
+  if (reviewText.length > 1000) {
+    return { error: "Comment must be 1000 characters or less." };
+  }
+  if (
+    body.experience_attested !== true &&
+    body.experience_attested !== "true"
+  ) {
+    return { error: "Confirm that this review is about your own experience." };
+  }
+  return { value: { rating, reviewText } };
+};
+
+const readActivityId = (raw) => {
+  const activityId = Number(raw);
+  if (!Number.isInteger(activityId) || activityId <= 0) return null;
+  return activityId;
+};
+
+const parentReviewColumns = `
+  id,
+  rating,
+  review_text,
+  created_at,
+  updated_at
+`;
+
+const activityCanBeReviewed = async (activityId) => {
+  const published = await db.query(
+    `SELECT id
+     FROM activities
+     WHERE id = $1
+       AND publication_status = 'PUBLISHED'`,
+    [activityId],
+  );
+  if (published.rowCount === 0) {
+    return { status: 404, error: "Published activity was not found." };
+  }
+
+  const sessions = await db.query(
+    `SELECT COUNT(*)::int AS still_open
+     FROM activity_sessions
+     WHERE activity_id = $1
+       AND status IS DISTINCT FROM 'CANCELLED'
+       AND (
+         (COALESCE(end_date, session_date)::timestamp + COALESCE(end_time, TIME '23:59:59'))
+         AT TIME ZONE timezone
+       ) > NOW()`,
+    [activityId],
+  );
+  if (sessions.rows[0].still_open > 0) {
+    return {
+      status: 400,
+      error: "You can review this activity after it ends.",
+    };
+  }
+  return { ok: true };
+};
+
+activitiesRouter.get("/:id/parent-reviews", async (req, res) => {
+  const activityId = readActivityId(req.params.id);
+  if (!activityId) {
+    return res.status(404).json({ error: "Published activity was not found." });
+  }
+
+  try {
+    const ready = await activityCanBeReviewed(activityId);
+    if (ready.error && ready.status === 404) {
+      return res.status(404).json({ error: ready.error });
+    }
+    const result = await db.query(
+      `SELECT id, rating, review_text, created_at, (user_id = $2) AS mine
+       FROM reviews
+       WHERE activity_id = $1
+         AND status = 'published'
+       ORDER BY created_at DESC`,
+      [activityId, req.user.id],
+    );
+    return res.json({ reviews: result.rows });
+  } catch (error) {
+    console.error("Activity parent review list error:", error);
+    return res.status(500).json({ error: "Unable to load reviews." });
+  }
+});
+
+activitiesRouter.post(
+  "/:id/parent-reviews",
+  requireRole("parent"),
+  async (req, res) => {
+    const activityId = readActivityId(req.params.id);
+    const parsed = readParentReview(req.body);
+    if (!activityId) {
+      return res
+        .status(404)
+        .json({ error: "Published activity was not found." });
+    }
+    if (parsed.error) return res.status(400).json({ error: parsed.error });
+
+    try {
+      const ready = await activityCanBeReviewed(activityId);
+      if (ready.error)
+        return res.status(ready.status).json({ error: ready.error });
+
+      const result = await db.query(
+        `INSERT INTO reviews (
+         user_id,
+         activity_id,
+         rating,
+         review_text,
+         status,
+         experience_attested
+       )
+       VALUES ($1, $2, $3, $4, 'published', TRUE)
+       RETURNING ${parentReviewColumns}`,
+        [req.user.id, activityId, parsed.value.rating, parsed.value.reviewText],
+      );
+      return res
+        .status(201)
+        .json({ review: { ...result.rows[0], mine: true } });
+    } catch (error) {
+      if (error.code === "23505") {
+        return res
+          .status(409)
+          .json({ error: "You already reviewed this activity." });
+      }
+      console.error("Activity parent review error:", error);
+      return res.status(500).json({ error: "Unable to save the review." });
+    }
+  },
+);
+
+activitiesRouter.patch(
+  "/:id/parent-reviews",
+  requireRole("parent"),
+  async (req, res) => {
+    const activityId = readActivityId(req.params.id);
+    const parsed = readParentReview(req.body);
+    if (!activityId) {
+      return res
+        .status(404)
+        .json({ error: "Published activity was not found." });
+    }
+    if (parsed.error) return res.status(400).json({ error: parsed.error });
+
+    try {
+      const ready = await activityCanBeReviewed(activityId);
+      if (ready.error)
+        return res.status(ready.status).json({ error: ready.error });
+
+      const result = await db.query(
+        `UPDATE reviews
+       SET rating = $1,
+           review_text = $2,
+           status = 'published',
+           experience_attested = TRUE
+       WHERE user_id = $3
+         AND activity_id = $4
+       RETURNING ${parentReviewColumns}`,
+        [parsed.value.rating, parsed.value.reviewText, req.user.id, activityId],
+      );
+      if (result.rowCount === 0) {
+        return res
+          .status(404)
+          .json({ error: "You have not reviewed this activity." });
+      }
+      return res.json({ review: { ...result.rows[0], mine: true } });
+    } catch (error) {
+      console.error("Activity parent review update error:", error);
+      return res.status(500).json({ error: "Unable to update the review." });
     }
   },
 );

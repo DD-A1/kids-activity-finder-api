@@ -2,6 +2,7 @@ import express from "express";
 import { db } from "../db/client.js";
 import { authenticateToken } from "../middleware/authenticateToken.js";
 import { requireRank } from "./providers.js";
+import { requireRole } from "../middleware/requireRole.js";
 
 // Schema limits (no migration in this file):
 // There is no event category table, and external_events has no category_id.
@@ -18,6 +19,8 @@ import { requireRank } from "./providers.js";
 // checks age_months the same way activities do, then does not filter on it.
 // A blank age range on an activity matches every age, and every event does too.
 // is_free is not a column. A null price_amount is returned as is_free true.
+// Parent reviews use reviews.external_event_id. They are not event_review_records.
+// PATCH /:id/review remains the moderator publication decision.
 
 export const eventsRouter = express.Router();
 eventsRouter.use(authenticateToken);
@@ -152,6 +155,38 @@ eventsRouter.get("/places", async (req, res) => {
   }
 });
 
+eventsRouter.get("/favorites", async (req, res) => {
+  try {
+    const result = await db.query(
+      `SELECT e.id, e.title, e.event_date, e.price_amount
+       FROM event_favorites f
+       JOIN external_events e ON e.id = f.external_event_id
+       WHERE f.user_id = $1
+       ORDER BY f.created_at DESC`,
+      [req.user.id],
+    );
+    return res.json({ favorites: result.rows });
+  } catch (error) {
+    console.error("Event favorite list error:", error);
+    return res.status(500).json({ error: "Unable to load saved events." });
+  }
+});
+
+eventsRouter.post("/:id/favorite", async (req, res) => {
+  try {
+    await db.query(
+      `INSERT INTO event_favorites (user_id, external_event_id)
+       VALUES ($1, $2)
+       ON CONFLICT (user_id, external_event_id) DO NOTHING`,
+      [req.user.id, req.params.id],
+    );
+    return res.status(201).json({ saved: true });
+  } catch (error) {
+    console.error("Save event favorite error:", error);
+    return res.status(500).json({ error: "Unable to save this event." });
+  }
+});
+
 eventsRouter.get("/published", async (req, res) => {
   const categoryId = Number(req.query.category_id);
   if (!Number.isInteger(categoryId) || categoryId <= 0) {
@@ -172,7 +207,22 @@ eventsRouter.get("/published", async (req, res) => {
 
   try {
     const result = await db.query(
-      `SELECT ${eventColumns}
+      `SELECT ${eventColumns},
+              COALESCE((
+                SELECT json_agg(
+                  json_build_object(
+                    'id', r.id,
+                    'rating', r.rating,
+                    'review_text', r.review_text,
+                    'created_at', r.created_at,
+                    'mine', r.user_id = $3
+                  )
+                  ORDER BY r.created_at DESC
+                )
+                FROM reviews r
+                WHERE r.external_event_id = external_events.id
+                  AND r.status = 'published'
+              ), '[]'::json) AS reviews
        FROM external_events
        WHERE status = 'PUBLISHED'
          AND id IN (
@@ -198,7 +248,7 @@ eventsRouter.get("/published", async (req, res) => {
            )
          )
        ORDER BY event_date, created_at DESC`,
-      [categoryId, location],
+      [categoryId, location, req.user.id],
     );
     return res.json({ events: result.rows.map(present) });
   } catch (error) {
@@ -584,6 +634,171 @@ eventsRouter.patch(
       });
     } finally {
       client.release();
+    }
+  },
+);
+
+const readParentReview = (body) => {
+  const rating = Number(body.rating);
+  const reviewText = String(body.review_text || "").trim();
+  if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+    return { error: "Choose a rating from 1 to 5." };
+  }
+  if (!reviewText) return { error: "Write a short comment." };
+  if (reviewText.length > 1000) {
+    return { error: "Comment must be 1000 characters or less." };
+  }
+  if (
+    body.experience_attested !== true &&
+    body.experience_attested !== "true"
+  ) {
+    return { error: "Confirm that this review is about your own experience." };
+  }
+  return { value: { rating, reviewText } };
+};
+
+const parentReviewColumns = `
+  id,
+  rating,
+  review_text,
+  created_at,
+  updated_at
+`;
+
+const eventCanBeReviewed = async (eventId) => {
+  const result = await db.query(
+    `SELECT
+       id,
+       status = 'PUBLISHED' AS published,
+       CASE
+         WHEN end_at IS NOT NULL THEN end_at <= NOW()
+         ELSE event_date < (NOW() AT TIME ZONE timezone)::date
+       END AS ended
+     FROM external_events
+     WHERE id = $1`,
+    [eventId],
+  );
+  if (result.rowCount === 0 || result.rows[0].published !== true) {
+    return { status: 404, error: "Published event was not found." };
+  }
+  if (result.rows[0].ended !== true) {
+    return { status: 400, error: "You can review this event after it ends." };
+  }
+  return { ok: true };
+};
+
+eventsRouter.get("/:id/parent-reviews", async (req, res) => {
+  const eventId = readEventId(req.params.id);
+  if (!eventId) {
+    return res.status(404).json({ error: "Published event was not found." });
+  }
+
+  try {
+    const published = await db.query(
+      `SELECT id
+       FROM external_events
+       WHERE id = $1
+         AND status = 'PUBLISHED'`,
+      [eventId],
+    );
+    if (published.rowCount === 0) {
+      return res.status(404).json({ error: "Published event was not found." });
+    }
+    const result = await db.query(
+      `SELECT id, rating, review_text, created_at, (user_id = $2) AS mine
+       FROM reviews
+       WHERE external_event_id = $1
+         AND status = 'published'
+       ORDER BY created_at DESC`,
+      [eventId, req.user.id],
+    );
+    return res.json({ reviews: result.rows });
+  } catch (error) {
+    console.error("Event parent review list error:", error);
+    return res.status(500).json({ error: "Unable to load reviews." });
+  }
+});
+
+eventsRouter.post(
+  "/:id/parent-reviews",
+  requireRole("parent"),
+  async (req, res) => {
+    const eventId = readEventId(req.params.id);
+    const parsed = readParentReview(req.body);
+    if (!eventId) {
+      return res.status(404).json({ error: "Published event was not found." });
+    }
+    if (parsed.error) return res.status(400).json({ error: parsed.error });
+
+    try {
+      const ready = await eventCanBeReviewed(eventId);
+      if (ready.error)
+        return res.status(ready.status).json({ error: ready.error });
+
+      const result = await db.query(
+        `INSERT INTO reviews (
+         user_id,
+         external_event_id,
+         rating,
+         review_text,
+         status,
+         experience_attested
+       )
+       VALUES ($1, $2, $3, $4, 'published', TRUE)
+       RETURNING ${parentReviewColumns}`,
+        [req.user.id, eventId, parsed.value.rating, parsed.value.reviewText],
+      );
+      return res
+        .status(201)
+        .json({ review: { ...result.rows[0], mine: true } });
+    } catch (error) {
+      if (error.code === "23505") {
+        return res
+          .status(409)
+          .json({ error: "You already reviewed this event." });
+      }
+      console.error("Event parent review error:", error);
+      return res.status(500).json({ error: "Unable to save the review." });
+    }
+  },
+);
+
+eventsRouter.patch(
+  "/:id/parent-reviews",
+  requireRole("parent"),
+  async (req, res) => {
+    const eventId = readEventId(req.params.id);
+    const parsed = readParentReview(req.body);
+    if (!eventId) {
+      return res.status(404).json({ error: "Published event was not found." });
+    }
+    if (parsed.error) return res.status(400).json({ error: parsed.error });
+
+    try {
+      const ready = await eventCanBeReviewed(eventId);
+      if (ready.error)
+        return res.status(ready.status).json({ error: ready.error });
+
+      const result = await db.query(
+        `UPDATE reviews
+       SET rating = $1,
+           review_text = $2,
+           status = 'published',
+           experience_attested = TRUE
+       WHERE user_id = $3
+         AND external_event_id = $4
+       RETURNING ${parentReviewColumns}`,
+        [parsed.value.rating, parsed.value.reviewText, req.user.id, eventId],
+      );
+      if (result.rowCount === 0) {
+        return res
+          .status(404)
+          .json({ error: "You have not reviewed this event." });
+      }
+      return res.json({ review: { ...result.rows[0], mine: true } });
+    } catch (error) {
+      console.error("Event parent review update error:", error);
+      return res.status(500).json({ error: "Unable to update the review." });
     }
   },
 );
