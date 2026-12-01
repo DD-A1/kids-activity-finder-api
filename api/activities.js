@@ -43,17 +43,56 @@ activitiesRouter.get("/categories", async (req, res) => {
   }
 });
 
+activitiesRouter.get("/places", async (req, res) => {
+  const query = String(req.query.q || "").trim();
+  if (query.length < 2) return res.json({ places: [] });
+
+  try {
+    const result = await db.query(
+      `SELECT label FROM (
+         SELECT city_name AS label
+         FROM geography.cities
+         WHERE city_name ILIKE $1 || '%'
+         UNION
+         SELECT postal_code AS label
+         FROM geography.postal_codes
+         WHERE postal_code ILIKE $1 || '%'
+         UNION
+         SELECT address_line_1 AS label
+         FROM activity_locations
+         WHERE address_line_1 ILIKE '%' || $1 || '%'
+       ) matches
+       WHERE label IS NOT NULL AND BTRIM(label) <> ''
+       ORDER BY label
+       LIMIT 8`,
+      [query],
+    );
+    return res.json({ places: result.rows.map((row) => row.label) });
+  } catch (error) {
+    console.error("Place suggestion error:", error);
+    return res.status(500).json({ error: "Unable to look up places." });
+  }
+});
+
 activitiesRouter.get("/published", async (req, res) => {
-  const categoryId = req.query.category_id ? Number(req.query.category_id) : null;
-  if (req.query.category_id && (!Number.isInteger(categoryId) || categoryId <= 0)) {
+  const categoryId = req.query.category_id
+    ? Number(req.query.category_id)
+    : null;
+  if (
+    req.query.category_id &&
+    (!Number.isInteger(categoryId) || categoryId <= 0)
+  ) {
     return res.status(400).json({ error: "Choose a category." });
   }
 
-  const ageMonths = req.query.age_months === undefined || req.query.age_months === ""
-    ? null
-    : Number(req.query.age_months);
+  const ageMonths =
+    req.query.age_months === undefined || req.query.age_months === ""
+      ? null
+      : Number(req.query.age_months);
   if (ageMonths !== null && (!Number.isInteger(ageMonths) || ageMonths < 0)) {
-    return res.status(400).json({ error: "Age must be a whole number of months." });
+    return res
+      .status(400)
+      .json({ error: "Age must be a whole number of months." });
   }
 
   const location = String(req.query.location || "").trim();
@@ -81,10 +120,14 @@ activitiesRouter.get("/published", async (req, res) => {
          AND (
            $3 = ''
            OR id IN (
-             SELECT activity_id
-             FROM activity_locations
-             WHERE location_notes ILIKE '%' || $3 || '%'
-                OR address_line_1 ILIKE '%' || $3 || '%'
+             SELECT al.activity_id
+             FROM activity_locations al
+             LEFT JOIN geography.cities c ON c.id = al.city_id
+             LEFT JOIN geography.postal_codes p ON p.id = al.postal_code_id
+             WHERE al.location_notes ILIKE '%' || $3 || '%'
+                OR al.address_line_1 ILIKE '%' || $3 || '%'
+                OR c.city_name ILIKE '%' || $3 || '%'
+                OR p.postal_code ILIKE $3 || '%'
            )
          )
        ORDER BY published_at DESC NULLS LAST, created_at DESC`,
@@ -93,7 +136,9 @@ activitiesRouter.get("/published", async (req, res) => {
     return res.json({ activities: result.rows });
   } catch (error) {
     console.error("Published activity list error:", error);
-    return res.status(500).json({ error: "Unable to load published activities." });
+    return res
+      .status(500)
+      .json({ error: "Unable to load published activities." });
   }
 });
 
@@ -139,7 +184,9 @@ activitiesRouter.delete("/:id/favorite", async (req, res) => {
     return res.json({ saved: false });
   } catch (error) {
     console.error("Remove favorite error:", error);
-    return res.status(500).json({ error: "Unable to remove this saved activity." });
+    return res
+      .status(500)
+      .json({ error: "Unable to remove this saved activity." });
   }
 });
 
@@ -186,7 +233,9 @@ const readActivity = (body) => {
     if (raw === null || raw === undefined || raw === "") return null;
     const months = Number(raw);
     if (!Number.isInteger(months) || months < 0) {
-      return { error: `${label} must be a whole number of months, or left blank.` };
+      return {
+        error: `${label} must be a whole number of months, or left blank.`,
+      };
     }
     return months;
   };
@@ -203,7 +252,9 @@ const readActivity = (body) => {
   if (!isFree) {
     priceAmount = Number(body.price_amount);
     if (!Number.isFinite(priceAmount) || priceAmount < 0) {
-      return { error: "Enter a price of 0 or more, or mark the activity as free." };
+      return {
+        error: "Enter a price of 0 or more, or mark the activity as free.",
+      };
     }
   }
 
@@ -328,10 +379,15 @@ activitiesRouter.patch("/:id/category", async (req, res) => {
       [req.params.id, req.user.id],
     );
     if (owned.rowCount === 0) {
-      return res.status(403).json({ error: "Only the provider owner can set the category." });
+      return res
+        .status(403)
+        .json({ error: "Only the provider owner can set the category." });
     }
 
-    await db.query(`DELETE FROM activity_category_links WHERE activity_id = $1`, [req.params.id]);
+    await db.query(
+      `DELETE FROM activity_category_links WHERE activity_id = $1`,
+      [req.params.id],
+    );
     await db.query(
       `INSERT INTO activity_category_links (activity_id, category_id, is_primary)
        VALUES ($1, $2, TRUE)`,
@@ -355,35 +411,45 @@ activitiesRouter.get("/pending", requireRank("moderator"), async (req, res) => {
     return res.json({ activities: result.rows });
   } catch (error) {
     console.error("Pending activity list error:", error);
-    return res.status(500).json({ error: "Unable to load activities waiting for review." });
+    return res
+      .status(500)
+      .json({ error: "Unable to load activities waiting for review." });
   }
 });
 
-activitiesRouter.patch("/:id/review", requireRank("moderator"), async (req, res) => {
-  const status = String(req.body.publication_status || "").trim();
-  if (status !== "PUBLISHED" && status !== "REJECTED") {
-    return res.status(400).json({ error: "Status must be PUBLISHED or REJECTED." });
-  }
+activitiesRouter.patch(
+  "/:id/review",
+  requireRank("moderator"),
+  async (req, res) => {
+    const status = String(req.body.publication_status || "").trim();
+    if (status !== "PUBLISHED" && status !== "REJECTED") {
+      return res
+        .status(400)
+        .json({ error: "Status must be PUBLISHED or REJECTED." });
+    }
 
-  try {
-    const publishedAt = status === "PUBLISHED" ? new Date() : null;
-    const result = await db.query(
-      `UPDATE activities
+    try {
+      const publishedAt = status === "PUBLISHED" ? new Date() : null;
+      const result = await db.query(
+        `UPDATE activities
        SET publication_status = $1::varchar,
            published_at = $2::timestamptz
        WHERE id = $3::bigint
          AND publication_status = 'PENDING_REVIEW'
        RETURNING ${activityColumns}`,
-      [status, publishedAt, req.params.id],
-    );
-    if (result.rowCount === 0) {
-      return res.status(404).json({ error: "Activity waiting for review was not found." });
+        [status, publishedAt, req.params.id],
+      );
+      if (result.rowCount === 0) {
+        return res
+          .status(404)
+          .json({ error: "Activity waiting for review was not found." });
+      }
+      return res.json({ activity: result.rows[0] });
+    } catch (error) {
+      console.error("Activity review error:", error);
+      return res.status(500).json({
+        error: error.message || "Unable to review the activity.",
+      });
     }
-    return res.json({ activity: result.rows[0] });
-  } catch (error) {
-    console.error("Activity review error:", error);
-    return res.status(500).json({
-      error: error.message || "Unable to review the activity.",
-    });
-  }
-});
+  },
+);

@@ -7,7 +7,7 @@ import { childrenRouter } from "./api/children.js";
 import { householdRouter } from "./api/household.js";
 import { providersRouter } from "./api/providers.js";
 import { activitiesRouter } from "./api/activities.js";
-
+import { eventsRouter } from "./api/events.js";
 
 dotenv.config();
 
@@ -24,9 +24,10 @@ app.use(
 app.use(express.json());
 app.use("/api/auth", authorizationRouter);
 app.use("/api/children", childrenRouter);
-app.use("/api/household", householdRouter); 
+app.use("/api/household", householdRouter);
 app.use("/api/providers", providersRouter);
 app.use("/api/activities", activitiesRouter);
+app.use("/api/events", eventsRouter);
 
 // Health check route
 app.get("/api/health", (req, res) => {
