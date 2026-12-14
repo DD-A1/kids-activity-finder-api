@@ -76,11 +76,64 @@ const asDate = (value) => {
   return String(value).slice(0, 10);
 };
 
-const present = (row) => ({
-  ...row,
-  event_date: asDate(row.event_date),
-  is_free: row.price_amount === null,
-});
+const publicImageUrl = (row) => {
+  const stored = String(row.image_url || "").trim();
+  if (/^https?:\/\//i.test(stored)) return stored;
+  const match = String(row.description || "").match(
+    /Public image:\s*(https?:\/\/\S+)/i,
+  );
+  if (!match) return null;
+  const url = match[1].replace(/[),.;]+$/, "");
+  return /^https?:\/\//i.test(url) ? url : null;
+};
+
+const present = (row) => {
+  const priceUnlisted = String(row.description || "").includes(
+    "Price was not listed.",
+  );
+  const imageUrl = publicImageUrl(row);
+  return {
+    ...row,
+    event_date: asDate(row.event_date),
+    is_free: row.price_amount === null && !priceUnlisted,
+    image_url: imageUrl,
+    image_alt: imageUrl ? `Public image for ${row.title}.` : null,
+  };
+};
+
+const eventImageColumn = `
+  (
+    SELECT BTRIM(l.image_attribution)
+    FROM event_source_links l
+    WHERE l.external_event_id = external_events.id
+      AND BTRIM(l.image_attribution) ~ '^https?://'
+    ORDER BY l.id
+    LIMIT 1
+  ) AS image_url
+`;
+
+const eventCategoryColumns = `
+  (
+    SELECT c.category_code
+    FROM event_source_links l
+    JOIN activity_categories c
+      ON split_part(l.source_record_id, ':', 2) = c.id::text
+    WHERE l.external_event_id = external_events.id
+      AND l.source_record_id LIKE 'category:%'
+    ORDER BY l.id
+    LIMIT 1
+  ) AS category_code,
+  (
+    SELECT c.category_name
+    FROM event_source_links l
+    JOIN activity_categories c
+      ON split_part(l.source_record_id, ':', 2) = c.id::text
+    WHERE l.external_event_id = external_events.id
+      AND l.source_record_id LIKE 'category:%'
+    ORDER BY l.id
+    LIMIT 1
+  ) AS category_name
+`;
 
 const categoryRecordId = (categoryId, eventId) =>
   `category:${categoryId}:${eventId}`;
@@ -123,9 +176,28 @@ const ensureProviderSource = async (client) => {
   return created.rows[0].id;
 };
 
+const placeSuggestionTerms = (query) => {
+  const house = query.match(/^\d+\s+(.+)$/);
+  const rest = house ? house[1].trim() : "";
+  const body = rest.length >= 2 ? rest : query;
+  const nameMatch = body.match(/[A-Za-z]{2,}/);
+  const zipMatch =
+    rest.length >= 2
+      ? rest.match(/\d{2,}/)
+      : house
+        ? null
+        : query.match(/\d{2,}/);
+  return {
+    name: nameMatch ? nameMatch[0] : body,
+    zip: zipMatch ? zipMatch[0] : body,
+    body,
+  };
+};
+
 eventsRouter.get("/places", async (req, res) => {
   const query = String(req.query.q || "").trim();
   if (query.length < 2) return res.json({ places: [] });
+  const terms = placeSuggestionTerms(query);
 
   try {
     const result = await db.query(
@@ -133,20 +205,34 @@ eventsRouter.get("/places", async (req, res) => {
          SELECT city_name AS label
          FROM geography.cities
          WHERE city_name ILIKE $1 || '%'
+            OR city_name ILIKE $2 || '%'
+            OR city_name ILIKE $4 || '%'
          UNION
          SELECT postal_code AS label
          FROM geography.postal_codes
          WHERE postal_code ILIKE $1 || '%'
+            OR postal_code ILIKE $3 || '%'
+            OR postal_code ILIKE $4 || '%'
+         UNION
+         SELECT address_line_1 AS label
+         FROM activity_locations
+         WHERE address_line_1 ILIKE '%' || $1 || '%'
+            OR address_line_1 ILIKE '%' || $2 || '%'
+            OR address_line_1 ILIKE '%' || $4 || '%'
          UNION
          SELECT address_line_1 AS label
          FROM external_events
          WHERE status = 'PUBLISHED'
-           AND address_line_1 ILIKE '%' || $1 || '%'
+           AND (
+             address_line_1 ILIKE '%' || $1 || '%'
+             OR address_line_1 ILIKE '%' || $2 || '%'
+             OR address_line_1 ILIKE '%' || $4 || '%'
+           )
        ) matches
        WHERE label IS NOT NULL AND BTRIM(label) <> ''
        ORDER BY label
        LIMIT 8`,
-      [query],
+      [query, terms.name, terms.zip, terms.body],
     );
     return res.json({ places: result.rows.map((row) => row.label) });
   } catch (error) {
@@ -208,6 +294,7 @@ eventsRouter.get("/published", async (req, res) => {
   try {
     const result = await db.query(
       `SELECT ${eventColumns},
+              ${eventImageColumn},
               COALESCE((
                 SELECT json_agg(
                   json_build_object(
@@ -553,7 +640,9 @@ eventsRouter.patch("/:id/category", async (req, res) => {
 eventsRouter.get("/pending", requireRank("moderator"), async (req, res) => {
   try {
     const result = await db.query(
-      `SELECT ${eventColumns}
+      `SELECT ${eventColumns},
+              ${eventImageColumn},
+              ${eventCategoryColumns}
        FROM external_events
        WHERE status = 'PENDING_REVIEW'
        ORDER BY created_at`,

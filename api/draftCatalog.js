@@ -6,7 +6,7 @@ const commonsImage = (fileName) =>
   `https://commons.wikimedia.org/wiki/Special:FilePath/${encodeURIComponent(fileName)}?width=960`;
 
 export const draftCatalogLimit =
-  "This route looks up public pages for the city in the request, then public museums, zoos, parks, libraries, gardens, and festivals if those pages have no listings. It does not use a paid API key or a secret. Listings are saved as PENDING_REVIEW and are not published. If that search finds nothing, Atlanta requests use the built-in example rows, and any other city is drafted from the request text.";
+  "This route looks up public pages for the city in the request, then public museums, zoos, parks, libraries, gardens, and festivals if those pages have no listings. It does not use a paid API key or a secret. Listings are saved as PENDING_REVIEW and are not published. If that search finds nothing, nothing is saved.";
 
 const sampleCategoryWords = {
   SPORTS: ["sports", "sport"],
@@ -681,72 +681,7 @@ const zipOf = (request) => {
   return match ? match[1] : null;
 };
 
-const draftsFromRequest = (request, place) => {
-  const givenTitle = readTitle(request);
-  const date = readDate(request);
-  const times = readTimes(request);
-  const ages = readAges(request);
-  const imageUrl = readImage(request);
-  const venue = readVenue(request);
-  const placeLabel = place?.label || "the requested place";
-  const address = clip(
-    [venue, place?.label].filter(Boolean).join(", ") ||
-      "Place was not in the request.",
-    255,
-  );
-  const categories = categoriesIn(request);
-  const kinds = kindsIn(request);
-  const many = categories.length * kinds.length > 1;
-  const ticketed = /\bticket/i.test(request);
-  const saidFree = /\bfree\b/i.test(request);
-  const notes = ["Saved from the staff request. Not published."];
-  if (!date) notes.push("Date was not in the request.");
-  if (!times.start) notes.push("Time was not in the request.");
-  if (!ages.given) notes.push("Ages were not in the request.");
-  if (!place) notes.push("Place was not in the request.");
-  if (!imageUrl) notes.push("No image URL was in the request.");
-
-  return kinds.flatMap((kind) =>
-    categories.map((categoryCode) => {
-      const kindWord = kind === "event" ? "event" : "activity";
-      const base =
-        givenTitle ||
-        `${categoryLabels[categoryCode]} ${kindWord} in ${placeLabel}`;
-      const title = clip(
-        many && givenTitle
-          ? `${givenTitle} (${categoryLabels[categoryCode]} ${kindWord})`
-          : base,
-        180,
-      );
-      return {
-        kind,
-        origin: "request",
-        title,
-        categoryCode,
-        date: date || fallbackDate(),
-        startTime: times.start || "09:00",
-        endTime: times.end,
-        minimumAgeMonths: ages.minimumAgeMonths,
-        maximumAgeMonths: ages.maximumAgeMonths,
-        age: ages.age,
-        venue: venue || place?.city || "Place was not in the request",
-        address,
-        city: place?.city || null,
-        postalCode: zipOf(request),
-        ticketed,
-        priceKnown: ticketed || saidFree ? true : false,
-        registrationUrl: null,
-        imageUrl,
-        imageAlt: imageUrl
-          ? `Image from the staff request for ${title}.`
-          : null,
-        summary: `${title}. ${notes.join(" ")}`,
-        timezone: place?.timezone || "America/New_York",
-        keywords: [],
-      };
-    }),
-  );
-};
+const draftsFromRequest = () => [];
 
 const exampleRows = () =>
   draftCatalog.map((item) => ({
@@ -757,11 +692,4 @@ const exampleRows = () =>
 
 const namesAtlanta = (request) => /\batlanta\b/i.test(String(request || ""));
 
-export const pickDrafts = (request) => {
-  if (namesAtlanta(request)) return exampleRows();
-  const place = readPlace(request);
-  if (place && !isSamplePlace(place)) return draftsFromRequest(request, place);
-  const samples = sampleMatches(request, place);
-  if (samples.length > 0) return samples;
-  return draftsFromRequest(request, place);
-};
+export const pickDrafts = () => [];

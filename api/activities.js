@@ -56,9 +56,28 @@ activitiesRouter.get("/categories", async (req, res) => {
   }
 });
 
+const placeSuggestionTerms = (query) => {
+  const house = query.match(/^\d+\s+(.+)$/);
+  const rest = house ? house[1].trim() : "";
+  const body = rest.length >= 2 ? rest : query;
+  const nameMatch = body.match(/[A-Za-z]{2,}/);
+  const zipMatch =
+    rest.length >= 2
+      ? rest.match(/\d{2,}/)
+      : house
+        ? null
+        : query.match(/\d{2,}/);
+  return {
+    name: nameMatch ? nameMatch[0] : body,
+    zip: zipMatch ? zipMatch[0] : body,
+    body,
+  };
+};
+
 activitiesRouter.get("/places", async (req, res) => {
   const query = String(req.query.q || "").trim();
   if (query.length < 2) return res.json({ places: [] });
+  const terms = placeSuggestionTerms(query);
 
   try {
     const result = await db.query(
@@ -66,19 +85,25 @@ activitiesRouter.get("/places", async (req, res) => {
          SELECT city_name AS label
          FROM geography.cities
          WHERE city_name ILIKE $1 || '%'
+            OR city_name ILIKE $2 || '%'
+            OR city_name ILIKE $4 || '%'
          UNION
          SELECT postal_code AS label
          FROM geography.postal_codes
          WHERE postal_code ILIKE $1 || '%'
+            OR postal_code ILIKE $3 || '%'
+            OR postal_code ILIKE $4 || '%'
          UNION
          SELECT address_line_1 AS label
          FROM activity_locations
          WHERE address_line_1 ILIKE '%' || $1 || '%'
+            OR address_line_1 ILIKE '%' || $2 || '%'
+            OR address_line_1 ILIKE '%' || $4 || '%'
        ) matches
        WHERE label IS NOT NULL AND BTRIM(label) <> ''
        ORDER BY label
        LIMIT 8`,
-      [query],
+      [query, terms.name, terms.zip, terms.body],
     );
     return res.json({ places: result.rows.map((row) => row.label) });
   } catch (error) {
@@ -162,7 +187,7 @@ activitiesRouter.get("/published", async (req, res) => {
        ORDER BY published_at DESC NULLS LAST, created_at DESC`,
       [categoryId, ageMonths, location, req.user.id],
     );
-    return res.json({ activities: result.rows });
+    return res.json({ activities: result.rows.map(withListingImage) });
   } catch (error) {
     console.error("Published activity list error:", error);
     return res
@@ -174,7 +199,15 @@ activitiesRouter.get("/published", async (req, res) => {
 activitiesRouter.get("/favorites", async (req, res) => {
   try {
     const result = await db.query(
-      `SELECT a.id, a.title, a.is_free, a.price_amount
+      `SELECT a.id, a.title,
+              CASE
+                WHEN a.description LIKE '%Price was not listed.%' THEN FALSE
+                ELSE a.is_free
+              END AS is_free,
+              CASE
+                WHEN a.description LIKE '%Price was not listed.%' THEN NULL
+                ELSE a.price_amount
+              END AS price_amount
        FROM activity_favorites f
        JOIN activities a ON a.id = f.activity_id
        WHERE f.user_id = $1
@@ -257,6 +290,34 @@ const activityImageColumns = `
     LIMIT 1
   ) AS image_alt
 `;
+
+const imageFromDescription = (description) => {
+  const match = String(description || "").match(
+    /Public image:\s*(https?:\/\/\S+)/i,
+  );
+  if (!match) return null;
+  const url = match[1].replace(/[),.;]+$/, "");
+  return /^https?:\/\//i.test(url) ? url : null;
+};
+
+const withListingImage = (row) => {
+  const stored = String(row.image_url || "").trim();
+  const imageUrl =
+    stored.startsWith("/uploads/") || /^https?:\/\//i.test(stored)
+      ? stored
+      : imageFromDescription(row.description);
+  const unlisted = String(row.description || "").includes(
+    "Price was not listed.",
+  );
+  return {
+    ...row,
+    is_free: unlisted ? false : row.is_free,
+    price_amount: unlisted ? null : row.price_amount,
+    image_url: imageUrl,
+    image_alt:
+      row.image_alt || (imageUrl ? `Public image for ${row.title}.` : null),
+  };
+};
 
 const clean = (value) => {
   const text = String(value || "").trim();
@@ -800,12 +861,64 @@ activitiesRouter.post("/:id/image", async (req, res) => {
 activitiesRouter.get("/pending", requireRank("moderator"), async (req, res) => {
   try {
     const result = await db.query(
-      `SELECT ${activityColumns}
+      `SELECT ${activityColumns},
+              ${activityImageColumns},
+              (
+                SELECT c.category_code
+                FROM activity_category_links l
+                JOIN activity_categories c ON c.id = l.category_id
+                WHERE l.activity_id = activities.id
+                ORDER BY l.is_primary DESC, l.category_id
+                LIMIT 1
+              ) AS category_code,
+              (
+                SELECT c.category_name
+                FROM activity_category_links l
+                JOIN activity_categories c ON c.id = l.category_id
+                WHERE l.activity_id = activities.id
+                ORDER BY l.is_primary DESC, l.category_id
+                LIMIT 1
+              ) AS category_name,
+              (
+                SELECT to_char(s.session_date, 'YYYY-MM-DD')
+                FROM activity_sessions s
+                WHERE s.activity_id = activities.id
+                ORDER BY s.session_date NULLS LAST, s.id
+                LIMIT 1
+              ) AS session_date,
+              (
+                SELECT to_char(s.start_time, 'HH24:MI')
+                FROM activity_sessions s
+                WHERE s.activity_id = activities.id
+                ORDER BY s.session_date NULLS LAST, s.id
+                LIMIT 1
+              ) AS start_time,
+              (
+                SELECT to_char(s.end_time, 'HH24:MI')
+                FROM activity_sessions s
+                WHERE s.activity_id = activities.id
+                ORDER BY s.session_date NULLS LAST, s.id
+                LIMIT 1
+              ) AS end_time,
+              (
+                SELECT al.address_line_1
+                FROM activity_locations al
+                WHERE al.activity_id = activities.id
+                ORDER BY al.id
+                LIMIT 1
+              ) AS address_line_1,
+              (
+                SELECT al.location_notes
+                FROM activity_locations al
+                WHERE al.activity_id = activities.id
+                ORDER BY al.id
+                LIMIT 1
+              ) AS venue_name
        FROM activities
        WHERE publication_status = 'PENDING_REVIEW'
        ORDER BY created_at`,
     );
-    return res.json({ activities: result.rows });
+    return res.json({ activities: result.rows.map(withListingImage) });
   } catch (error) {
     console.error("Pending activity list error:", error);
     return res

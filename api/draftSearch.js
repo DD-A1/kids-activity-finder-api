@@ -1,11 +1,16 @@
-import { readPlace } from "./draftCatalog.js";
+import { readPlace, isRoundupTitle } from "./draftCatalog.js";
 
 // Public lookup for staff drafts. No paid API and no secret.
 // DuckDuckGo HTML search finds public pages. Those pages are read for
 // schema.org JSON-LD, a public image, and any date, time, or age they state.
-// If that finds nothing, Wikidata supplies public museums, zoos, parks,
-// libraries, gardens, and festivals in that city. The caller uses the sample
-// catalog when this returns [].
+// If that finds nothing, Wikidata looks up one theater, one class, one show,
+// one festival, and other single venues in that city. Each lookup is separate,
+// so one slow query does not drop the rest. A missing image is filled from the
+// official page when that page has one. If the page has no image, a public
+// photo of that place is used when Wikidata or Wikimedia Commons has one.
+// That photo is kept only after the file URL answers as an image. A guessed
+// file name is never stored. This returns [] when neither source has a
+// specific listing.
 
 const searchTimeoutMs = 6000;
 const pageTimeoutMs = 4000;
@@ -40,7 +45,15 @@ const categoryWords = [
   ],
   [
     "EDUCATION",
-    ["education", "museum", "learn", "learning", "children's museum"],
+    [
+      "education",
+      "museum",
+      "learn",
+      "learning",
+      "children's museum",
+      "dance",
+      "ballet",
+    ],
   ],
   [
     "RECREATION",
@@ -114,25 +127,6 @@ const decodeText = (value) =>
       .replace(/&gt;/g, ">"),
     500,
   );
-
-const isRoundupTitle = (title) => {
-  const text = String(title || "")
-    .toLowerCase()
-    .replace(/\s+/g, " ")
-    .trim();
-  if (!text) return false;
-  if (/^list of\b/.test(text)) return true;
-  if (/\bthings to do\b/.test(text)) return true;
-  if (/\bkids activities\b/.test(text)) return true;
-  if (/\bout and about\b/.test(text)) return true;
-  if (/\bfun and free\b/.test(text)) return true;
-  if (/\bbest\b/.test(text)) return true;
-  if (/\b\d+\s*\+/.test(text)) return true;
-  if (/\btop\s+\d+\b/.test(text)) return true;
-  if (/\b\d+\s+(fun|things|activities|places|ideas|family|free)\b/.test(text))
-    return true;
-  return false;
-};
 
 const includesText = (haystack, needle) => {
   const text = String(needle || "")
@@ -611,6 +605,68 @@ export const listingsFromHtml = (html, pageUrl, requestPlace) => {
 
 const binding = (row, name) => row?.[name]?.value || "";
 
+const listingRole = (kindLabel, title) => {
+  const kind = String(kindLabel || "").toLowerCase();
+  const name = String(title || "").toLowerCase();
+  if (/\bfestival\b/.test(`${kind} ${name}`)) return "festival";
+  if (/dance school|ballet school|dance studio/.test(kind)) return "class";
+  if (
+    /theatre company|theater company|theatre troupe|theater troupe/.test(kind)
+  )
+    return "show";
+  if (/theatre|theater/.test(kind)) return "theater";
+  return "venue";
+};
+
+const specificScore = ({ web, street, imageUrl, date, title }) => {
+  let score = 0;
+  if (web) score += 4;
+  if (street) score += 3;
+  if (imageUrl) score += 2;
+  if (date) score += 2;
+  if (/\b(child|children|kids|family|puppet|zoo|music)\b/i.test(title || ""))
+    score += 3;
+  return score;
+};
+
+const chooseSpecific = (candidates) => {
+  const used = new Set();
+  const picked = [];
+  const take = (role) => {
+    const winner = candidates
+      .filter(
+        (item) =>
+          item.role === role &&
+          item.listing &&
+          !used.has(item.listing.title.toLowerCase()),
+      )
+      .sort((left, right) => right.score - left.score)[0];
+    if (!winner) return;
+    used.add(winner.listing.title.toLowerCase());
+    picked.push(winner.listing);
+  };
+  take("theater");
+  take("class");
+  take("show");
+  take("festival");
+  const rest = candidates
+    .filter(
+      (item) =>
+        item.role === "venue" &&
+        item.listing &&
+        item.listing.registrationUrl &&
+        /\d/.test(item.listing.address || "") &&
+        !used.has(item.listing.title.toLowerCase()),
+    )
+    .sort((left, right) => right.score - left.score);
+  for (const item of rest) {
+    if (picked.length >= maxListings) break;
+    used.add(item.listing.title.toLowerCase());
+    picked.push(item.listing);
+  }
+  return picked.slice(0, maxListings);
+};
+
 export const listingsFromPlaces = (payload, requestPlace) => {
   const rows = payload?.results?.bindings;
   if (!Array.isArray(rows) || !requestPlace?.city) return [];
@@ -620,21 +676,21 @@ export const listingsFromPlaces = (payload, requestPlace) => {
     const id = (binding(row, "item").match(/Q\d+$/) || [])[0];
     const title = decodeText(binding(row, "itemLabel"));
     if (!id || isRoundupTitle(title) || title.toLowerCase() === city) continue;
-    const current = byItem.get(id);
     const imageUrl = publicUrl(binding(row, "image"));
-    if (current && (current.imageUrl || !imageUrl)) continue;
     const kindLabel = decodeText(binding(row, "kindLabel"));
     const street = decodeText(binding(row, "street"));
     const web = publicUrl(binding(row, "web"));
+    const start = dateParts(binding(row, "start"));
+    if (start.time === "00:00") start.time = null;
     const ages = agesFrom(`${title} ${kindLabel}`);
+    const role = listingRole(kindLabel, title);
     const listing = listingShell({
       title,
-      kind: /\b(festival|parade|fair)\b/i.test(`${title} ${kindLabel}`)
-        ? "event"
-        : "activity",
-      categoryCode: categoryFor(`${title} ${kindLabel}`),
-      date: null,
-      startTime: null,
+      kind: role === "festival" ? "event" : "activity",
+      categoryCode:
+        role === "class" ? "EDUCATION" : categoryFor(`${title} ${kindLabel}`),
+      date: start.date,
+      startTime: start.time,
       endTime: null,
       ages,
       venue: title,
@@ -648,33 +704,31 @@ export const listingsFromPlaces = (payload, requestPlace) => {
       priceKnown: false,
       priceAmount: null,
     });
-    if (listing) byItem.set(id, listing);
-  }
-  const buckets = [...byItem.values()]
-    .sort(
-      (left, right) =>
-        Number(Boolean(right.imageUrl)) - Number(Boolean(left.imageUrl)),
+    if (!listing) continue;
+    let score = specificScore({
+      web,
+      street,
+      imageUrl,
+      date: start.date,
+      title,
+    });
+    if (role === "class" && /\b(dance|ballet|class)\b/i.test(title)) score += 2;
+    if (
+      role === "festival" &&
+      /\b(child|children|kids|family|music|folk|parade)\b/i.test(title)
     )
-    .reduce((groups, row) => {
-      const list = groups.get(row.categoryCode) || [];
-      list.push(row);
-      groups.set(row.categoryCode, list);
-      return groups;
-    }, new Map());
-  return mixListings(buckets);
-};
-
-const mixListings = (buckets) => {
-  const lists = [...buckets.values()];
-  const picked = [];
-  while (picked.length < maxListings && lists.some((list) => list.length > 0)) {
-    for (const list of lists) {
-      if (picked.length >= maxListings) break;
-      const next = list.shift();
-      if (next) picked.push(next);
-    }
+      score += 4;
+    if (role === "festival" && /\b(conference|film)\b/i.test(title)) score -= 3;
+    const candidate = {
+      role,
+      score,
+      listing: { ...listing, focus: role },
+    };
+    const previous = byItem.get(id);
+    if (previous && previous.score >= candidate.score) continue;
+    byItem.set(id, candidate);
   }
-  return picked;
+  return chooseSpecific([...byItem.values()]);
 };
 
 const resultLinks = (html) => {
@@ -806,24 +860,68 @@ const placeListings = async (place) => {
   }
   if (!entity) return [];
 
-  const sparql = `
-    SELECT ?item ?itemLabel ?kindLabel ?image ?street ?web WHERE {
-      SERVICE wikibase:label { bd:serviceParam wikibase:language "en". }
-      VALUES ?kind { wd:Q33506 wd:Q43501 wd:Q22698 wd:Q7075 wd:Q167346 wd:Q132241 }
-      ?item wdt:P31/wdt:P279* ?kind .
-      ?item wdt:P131* wd:${entity.id} .
+  const id = entity.id;
+  const details = `
       OPTIONAL { ?item wdt:P18 ?image }
       OPTIONAL { ?item wdt:P6375 ?street }
       OPTIONAL { ?item wdt:P856 ?web }
-    }
-    LIMIT 40`;
+      OPTIONAL { ?item wdt:P580 ?start }
+      SERVICE wikibase:label { bd:serviceParam wikibase:language "en". }`;
+  const queries = [
+    `
+    SELECT ?item ?itemLabel ?kindLabel ?image ?street ?web ?start WHERE {
+      VALUES ?kind { wd:Q24354 wd:Q2416110 }
+      ?item wdt:P31 ?kind .
+      ?item wdt:P131* wd:${id} .
+      ${details}
+    } LIMIT 8`,
+    `
+    SELECT ?item ?itemLabel ?kindLabel ?image ?street ?web ?start WHERE {
+      VALUES ?kind { wd:Q1561361 wd:Q23005233 }
+      ?item wdt:P31 ?kind .
+      ?item wdt:P131* wd:${id} .
+      ${details}
+    } LIMIT 8`,
+    `
+    SELECT ?item ?itemLabel ?kindLabel ?image ?street ?web ?start WHERE {
+      VALUES ?kind { wd:Q742421 }
+      ?item wdt:P31 ?kind .
+      ?item wdt:P131* wd:${id} .
+      FILTER EXISTS { ?item wdt:P856 ?site }
+      ${details}
+    } LIMIT 6`,
+    `
+    SELECT ?item ?itemLabel ?kindLabel ?image ?street ?web ?start WHERE {
+      ?item wdt:P131* wd:${id} .
+      ?item rdfs:label ?itemLabel . FILTER(LANG(?itemLabel)="en")
+      FILTER(CONTAINS(LCASE(?itemLabel), "festival"))
+      BIND("festival" AS ?kindLabel)
+      OPTIONAL { ?item wdt:P18 ?image }
+      OPTIONAL { ?item wdt:P6375 ?street }
+      OPTIONAL { ?item wdt:P856 ?web }
+      OPTIONAL { ?item wdt:P580 ?start }
+    } LIMIT 12`,
+    `
+    SELECT ?item ?itemLabel ?kindLabel ?image ?street ?web ?start WHERE {
+      VALUES ?kind { wd:Q33506 wd:Q43501 wd:Q22698 wd:Q7075 wd:Q167346 }
+      ?item wdt:P31 ?kind .
+      ?item wdt:P131* wd:${id} .
+      ${details}
+    } LIMIT 12`,
+  ];
+  const groups = await Promise.all(queries.map((sparql) => sparqlRows(sparql)));
+  return listingsFromPlaces({ results: { bindings: groups.flat() } }, place);
+};
+
+const sparqlRows = async (sparql) => {
   const query = new URL("https://query.wikidata.org/sparql");
   query.searchParams.set("query", sparql);
   query.searchParams.set("format", "json");
-  const body = await fetchText(query.toString(), 8000);
+  const body = await fetchText(query.toString(), 30000);
   if (!body) return [];
   try {
-    return listingsFromPlaces(JSON.parse(body), place);
+    const rows = JSON.parse(body)?.results?.bindings;
+    return Array.isArray(rows) ? rows : [];
   } catch {
     return [];
   }
@@ -866,8 +964,270 @@ const draftsFromPage = async (link, place, depth, seen) => {
   return listingsFromHtml(html, link, place);
 };
 
+const inferredFocus = (item) => {
+  if (item?.focus) return item.focus;
+  const text = `${item?.title || ""} ${item?.venue || ""}`.toLowerCase();
+  if (/\bfestival\b/.test(text)) return "festival";
+  if (/\b(dance|ballet|class)\b/.test(text)) return "class";
+  if (/\b(theater|theatre)\b/.test(text)) return "theater";
+  return "venue";
+};
+
+const pageImage = (html, pageUrl) => {
+  const image = publicUrl(metaContent(html, "og:image"), pageUrl);
+  if (!image) return null;
+  if (
+    /default-image|placeholder|squarespace\.png|spacer|blank\.(png|gif|jpe?g)/i.test(
+      image,
+    )
+  )
+    return null;
+  return image;
+};
+
+const addPageImages = async (items) => {
+  await Promise.all(
+    items.map(async (item) => {
+      if (!item || item.imageUrl || !item.registrationUrl) return;
+      const html = await fetchText(item.registrationUrl, pageTimeoutMs);
+      const image = pageImage(html, item.registrationUrl);
+      if (!image) return;
+      item.imageUrl = image;
+      item.imageAlt = `Public image for ${clip(item.title, 120)}.`;
+    }),
+  );
+  return items;
+};
+
+const imageResponds = async (url) => {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), pageTimeoutMs);
+  try {
+    const response = await fetch(url, {
+      method: "HEAD",
+      redirect: "follow",
+      signal: controller.signal,
+      headers: { "User-Agent": userAgent },
+    });
+    if (!response.ok) return false;
+    const type = String(response.headers.get("content-type") || "");
+    return type.startsWith("image/") && type !== "image/svg+xml";
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+const confirmedImageUrl = async (info) => {
+  if (!info) return null;
+  const mime = String(info.mime || "");
+  if (!mime.startsWith("image/") || mime === "image/svg+xml") return null;
+  const candidates = [info.thumburl, info.url]
+    .map((value) => publicUrl(value))
+    .filter(Boolean);
+  for (const url of candidates) {
+    if (await imageResponds(url)) return url;
+  }
+  return null;
+};
+
+const commonsFileUrl = async (fileName) => {
+  const name = String(fileName || "")
+    .replace(/^File:/i, "")
+    .trim();
+  if (!name) return null;
+  const query = new URL("https://commons.wikimedia.org/w/api.php");
+  query.searchParams.set("action", "query");
+  query.searchParams.set("titles", `File:${name}`);
+  query.searchParams.set("prop", "imageinfo");
+  query.searchParams.set("iiprop", "url|mime");
+  query.searchParams.set("iiurlwidth", "960");
+  query.searchParams.set("format", "json");
+  const body = await fetchText(query.toString(), searchTimeoutMs);
+  if (!body) return null;
+  let pages = [];
+  try {
+    pages = Object.values(JSON.parse(body)?.query?.pages || {});
+  } catch {
+    return null;
+  }
+  for (const page of pages) {
+    if (page.missing !== undefined) continue;
+    const url = await confirmedImageUrl(page.imageinfo?.[0]);
+    if (url) return url;
+  }
+  return null;
+};
+
+const wikidataPlaceImage = async (name) => {
+  const search = new URL("https://www.wikidata.org/w/api.php");
+  search.searchParams.set("action", "wbsearchentities");
+  search.searchParams.set("search", clip(name, 80));
+  search.searchParams.set("language", "en");
+  search.searchParams.set("format", "json");
+  search.searchParams.set("type", "item");
+  search.searchParams.set("limit", "5");
+  const found = await fetchText(search.toString(), searchTimeoutMs);
+  if (!found) return null;
+  let results = [];
+  try {
+    results = JSON.parse(found).search || [];
+  } catch {
+    return null;
+  }
+  const wanted = String(name || "")
+    .trim()
+    .toLowerCase();
+  const placeLike =
+    /zoo|museum|park|garden|library|theat|aquarium|school|center|centre|festival|hall|gallery|playground/;
+  const entity =
+    results.find(
+      (row) =>
+        String(row.label || "")
+          .trim()
+          .toLowerCase() === wanted,
+    ) ||
+    results.find((row) => {
+      const label = String(row.label || "")
+        .trim()
+        .toLowerCase();
+      const description = String(row.description || "").toLowerCase();
+      return label.includes(wanted) && placeLike.test(description);
+    });
+  if (!entity?.id || !/^Q\d+$/.test(entity.id)) return null;
+  const detailsUrl = `https://www.wikidata.org/w/api.php?action=wbgetentities&ids=${entity.id}&props=claims&format=json`;
+  const details = await fetchText(detailsUrl, searchTimeoutMs);
+  if (!details) return null;
+  let fileName = "";
+  try {
+    const claims = JSON.parse(details).entities?.[entity.id]?.claims?.P18 || [];
+    fileName = claims[0]?.mainsnak?.datavalue?.value || "";
+  } catch {
+    return null;
+  }
+  if (typeof fileName !== "string" || !fileName.trim()) return null;
+  return commonsFileUrl(fileName);
+};
+
+const commonsSearchImage = async (name, city) => {
+  const place = clip(name, 80);
+  const where = clip(city, 80);
+  const searchText =
+    where && !place.toLowerCase().includes(where.toLowerCase())
+      ? `${place} ${where}`
+      : place;
+  const query = new URL("https://commons.wikimedia.org/w/api.php");
+  query.searchParams.set("action", "query");
+  query.searchParams.set("generator", "search");
+  query.searchParams.set("gsrsearch", searchText);
+  query.searchParams.set("gsrnamespace", "6");
+  query.searchParams.set("gsrlimit", "6");
+  query.searchParams.set("prop", "imageinfo");
+  query.searchParams.set("iiprop", "url|mime");
+  query.searchParams.set("iiurlwidth", "960");
+  query.searchParams.set("format", "json");
+  const body = await fetchText(query.toString(), searchTimeoutMs);
+  if (!body) return null;
+  let pages = [];
+  try {
+    pages = Object.values(JSON.parse(body)?.query?.pages || {});
+  } catch {
+    return null;
+  }
+  const needed = String(name || "")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((word) => word.length > 3);
+  const generic = new Set([
+    "park",
+    "garden",
+    "museum",
+    "library",
+    "center",
+    "centre",
+    "school",
+    "festival",
+    "parade",
+    "theater",
+    "theatre",
+  ]);
+  if (needed.length === 0) return null;
+  if (needed.length === 1 && generic.has(needed[0])) return null;
+  const skipTitle =
+    /logo|icon|flag|coat of arms|locator|diagram|\bmap\b|signature|seal\b|wordmark/i;
+  const files = pages.filter((page) => page && typeof page === "object");
+  files.sort((left, right) => (left.index || 0) - (right.index || 0));
+  for (const page of files) {
+    const title = String(page.title || "");
+    if (skipTitle.test(title)) continue;
+    const haystack = title.toLowerCase();
+    const matched = needed.filter((word) => haystack.includes(word));
+    const enough =
+      needed.length === 1 ? matched.length === 1 : matched.length >= 2;
+    if (!enough) continue;
+    const url = await confirmedImageUrl(page.imageinfo?.[0]);
+    if (url) return url;
+  }
+  return null;
+};
+
+const publicPlaceImage = async (item) => {
+  const city = clip(item?.city, 80);
+  const venue = clip(item?.venue, 120);
+  const title = clip(item?.title, 120);
+  const place =
+    venue && venue.toLowerCase() !== city.toLowerCase() ? venue : title;
+  if (!place || place.length < 3) return null;
+  return (await wikidataPlaceImage(place)) || commonsSearchImage(place, city);
+};
+
+const addPlaceImages = async (items) => {
+  await addPageImages(items);
+  await Promise.all(
+    items.map(async (item) => {
+      if (!item || item.imageUrl) return;
+      const image = await publicPlaceImage(item);
+      if (!image) return;
+      item.imageUrl = image;
+      item.imageAlt = `Public image of ${clip(item.venue || item.title, 120)}.`;
+    }),
+  );
+  return items;
+};
+
+const mergeSpecific = (pages, places) => {
+  const combined = [];
+  const seen = new Set();
+  const add = (item) => {
+    if (!item || isRoundupTitle(item.title)) return;
+    const key = String(item.title || "")
+      .trim()
+      .toLowerCase();
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    combined.push(item);
+  };
+  for (const role of ["theater", "class", "show", "festival"]) {
+    add(
+      pages.find((item) => inferredFocus(item) === role) ||
+        places.find((item) => item.focus === role),
+    );
+  }
+  for (const item of [...pages, ...places]) add(item);
+  return combined;
+};
+
 export const searchPublicDrafts = async (request) => {
-  const place = searchPlace(readPlace(request));
+  const text = String(request || "");
+  let place = searchPlace(readPlace(text));
+  if (!place?.city && /\batlanta\b/i.test(text)) {
+    place = searchPlace({
+      city: "Atlanta",
+      stateName: "Georgia",
+      label: "Atlanta, Georgia",
+    });
+  }
   if (!place?.city) return [];
   const query = searchQuery(request, place);
   try {
@@ -879,15 +1239,14 @@ export const searchPublicDrafts = async (request) => {
     const pages = await Promise.all(
       links.map((link) => draftsFromPage(link, place, 0, seen)),
     );
-    const localPages = uniqueListings(
-      pages.flat().filter((item) => mentionsCity(item, place)),
-    );
-    if (localPages.length > 0) return localPages;
-    const fromPlaces = uniqueListings(
-      places.filter((item) => mentionsCity(item, place)),
-    );
-    if (fromPlaces.length > 0) return fromPlaces;
-    return [];
+    const localPages = pages.flat().filter((item) => mentionsCity(item, place));
+    const fromPlaces = places.filter((item) => mentionsCity(item, place));
+    const listings = uniqueListings(mergeSpecific(localPages, fromPlaces));
+    try {
+      return await addPlaceImages(listings);
+    } catch {
+      return listings;
+    }
   } catch {
     return [];
   }

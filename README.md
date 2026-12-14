@@ -4,7 +4,7 @@ Kids Activity Finder helps families discover children's activities, ongoing prog
 
 Parents follow the provider's or organizer's own website or registration link. The app does not process bookings, tickets, or payments.
 
-The product source of truth is Master Project Blueprint Version 2.0. The first market is metro Atlanta, with a statewide Georgia design. The approved database is 51 MVP tables. `market_demographics` is future analytics and is not part of the MVP. The earlier 45-table draft is historical.
+The first market is metro Atlanta, with a statewide Georgia design. The approved database is 51 MVP tables. `market_demographics` is future analytics and is not part of the MVP. 
 
 ## Who uses it
 
@@ -56,6 +56,4 @@ Hosting, media storage, email, and deployment are not final until they are writt
 - Admin task history uses `task_id`. The reminder field is `remind_at`.
 - The MVP does not include identifiable photos of children, parent photo uploads, or general scraping of social networks. Public-event images are used only when reuse is allowed.
 
-## Decisions
 
-Keep this README aligned with Blueprint v2.0. Record an open decision instead of guessing. Changes to child privacy, provider verification, public-event collection, media permissions, legal terms, or MVP boundaries need an explicit product decision.
