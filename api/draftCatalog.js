@@ -692,4 +692,65 @@ const exampleRows = () =>
 
 const namesAtlanta = (request) => /\batlanta\b/i.test(String(request || ""));
 
+export const isRoundupTitle = (title) => {
+  const text = String(title || "")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!text) return false;
+  if (/^list of\b/.test(text)) return true;
+  if (/\bthings to do\b/.test(text)) return true;
+  if (/\bkids activities\b/.test(text)) return true;
+  if (/\bout and about\b/.test(text)) return true;
+  if (/\bin and around\b/.test(text)) return true;
+  if (/\bin the area\b/.test(text)) return true;
+  if (/\bclasses in\b/.test(text)) return true;
+  if (/\b(theater|theatre) classes\b/.test(text)) return true;
+  if (/\bguides?\b/.test(text)) return true;
+  if (/\bfun and free\b/.test(text)) return true;
+  if (/\bbest\b/.test(text)) return true;
+  if (/\b\d+\s*\+/.test(text)) return true;
+  if (/\btop\s+\d+\b/.test(text)) return true;
+  if (/\b\d+\s+(fun|things|activities|places|ideas|family|free)\b/.test(text))
+    return true;
+  return false;
+};
+
+const placeholderDraft = (item) => {
+  const title = String(item?.title || "");
+  const place = `${item?.venue || ""} ${item?.address || ""}`;
+  return (
+    /requested place/i.test(title) ||
+    /place was not in the request/i.test(place)
+  );
+};
+
+export const selectNewDrafts = (found, pendingTitles = []) => {
+  const pending = new Set(
+    (pendingTitles || [])
+      .map((title) =>
+        String(title || "")
+          .trim()
+          .toLowerCase(),
+      )
+      .filter(Boolean),
+  );
+  const create = [];
+  const skipped = [];
+  for (const item of found || []) {
+    const title = String(item?.title || "").trim();
+    if (!title || placeholderDraft(item) || isRoundupTitle(title)) continue;
+    if (pending.has(title.toLowerCase())) {
+      skipped.push({
+        kind: item.kind === "event" && item.date ? "event" : "activity",
+        title,
+        reason: "Already waiting for review.",
+      });
+      continue;
+    }
+    create.push(item);
+  }
+  return { create, skipped };
+};
+
 export const pickDrafts = () => [];
