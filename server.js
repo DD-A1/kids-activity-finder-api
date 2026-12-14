@@ -11,7 +11,6 @@ import { providersRouter } from "./api/providers.js";
 import { activitiesRouter } from "./api/activities.js";
 import { eventsRouter } from "./api/events.js";
 import { reportsRouter } from "./api/reports.js";
-import { draftsRouter } from "./api/drafts.js";
 
 dotenv.config();
 
@@ -25,7 +24,7 @@ const uploadsRoot = path.join(
 // Middleware
 app.use(
   cors({
-    origin: "http://localhost:5173",
+    origin: process.env.CLIENT_ORIGIN || "http://localhost:5173",
   }),
 );
 
@@ -38,7 +37,6 @@ app.use("/api/providers", providersRouter);
 app.use("/api/activities", activitiesRouter);
 app.use("/api/events", eventsRouter);
 app.use("/api/reports", reportsRouter);
-app.use("/api/drafts", draftsRouter);
 
 // Health check route
 app.get("/api/health", (req, res) => {
