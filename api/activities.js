@@ -17,7 +17,26 @@ const uploadsRoot = path.resolve(
 const maxImageBytes = 5 * 1024 * 1024;
 
 export const activitiesRouter = express.Router();
-activitiesRouter.use(authenticateToken);
+
+const guestCanRead = (req) => {
+  if (req.method !== "GET") return false;
+  return (
+    req.path === "/categories" ||
+    req.path === "/published" ||
+    req.path === "/places"
+  );
+};
+
+activitiesRouter.use((req, res, next) => {
+  if (
+    guestCanRead(req) &&
+    !String(req.headers.authorization || "").startsWith("Bearer ")
+  ) {
+    req.user = { id: null };
+    return next();
+  }
+  return authenticateToken(req, res, next);
+});
 
 const establishedCategories = [
   ["SPORTS", "Sports"],
@@ -185,7 +204,12 @@ activitiesRouter.get("/published", async (req, res) => {
            )
          )
        ORDER BY published_at DESC NULLS LAST, created_at DESC`,
-      [categoryId, ageMonths, location, req.user.id],
+      [
+        categoryId,
+        ageMonths,
+        location,
+        req.user && req.user.id ? req.user.id : null,
+      ],
     );
     return res.json({ activities: result.rows.map(withListingImage) });
   } catch (error) {

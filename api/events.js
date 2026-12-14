@@ -23,7 +23,22 @@ import { requireRole } from "../middleware/requireRole.js";
 // PATCH /:id/review remains the moderator publication decision.
 
 export const eventsRouter = express.Router();
-eventsRouter.use(authenticateToken);
+
+const guestCanRead = (req) => {
+  if (req.method !== "GET") return false;
+  return req.path === "/published" || req.path === "/places";
+};
+
+eventsRouter.use((req, res, next) => {
+  if (
+    guestCanRead(req) &&
+    !String(req.headers.authorization || "").startsWith("Bearer ")
+  ) {
+    req.user = { id: null };
+    return next();
+  }
+  return authenticateToken(req, res, next);
+});
 
 const establishedCategories = [
   ["SPORTS", "Sports"],
@@ -335,7 +350,7 @@ eventsRouter.get("/published", async (req, res) => {
            )
          )
        ORDER BY event_date, created_at DESC`,
-      [categoryId, location, req.user.id],
+      [categoryId, location, req.user && req.user.id ? req.user.id : null],
     );
     return res.json({ events: result.rows.map(present) });
   } catch (error) {
