@@ -11,6 +11,8 @@ import { providersRouter } from "./api/providers.js";
 import { activitiesRouter } from "./api/activities.js";
 import { eventsRouter } from "./api/events.js";
 import { reportsRouter } from "./api/reports.js";
+import { draftsRouter } from "./api/drafts.js";
+import { rolesRouter } from "./api/roles.js";
 
 dotenv.config();
 
@@ -37,6 +39,8 @@ app.use("/api/providers", providersRouter);
 app.use("/api/activities", activitiesRouter);
 app.use("/api/events", eventsRouter);
 app.use("/api/reports", reportsRouter);
+app.use("/api/drafts", draftsRouter);
+app.use("/api/roles", rolesRouter);
 
 // Health check route
 app.get("/api/health", (req, res) => {

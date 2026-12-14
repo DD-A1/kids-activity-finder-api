@@ -3,7 +3,7 @@ import express from "express";
 import { db } from "../db/client.js";
 import { authenticateToken } from "../middleware/authenticateToken.js";
 import { requireRank } from "./providers.js";
-import { draftCatalogLimit } from "./draftCatalog.js";
+import { draftCatalogLimit, selectNewDrafts } from "./draftCatalog.js";
 import { searchPublicDrafts } from "./draftSearch.js";
 
 // Staff drafts reuse the activity and event insert columns.
@@ -504,7 +504,7 @@ draftsRouter.post("/", requireRank("moderator"), async (req, res) => {
   try {
     const found = await searchPublicDrafts(parsed.value);
     if (found.length > 0) {
-      picked = found;
+      picked = selectNewDrafts(found).create;
       source = "web_search";
     }
   } catch (error) {
@@ -536,14 +536,6 @@ draftsRouter.post("/", requireRank("moderator"), async (req, res) => {
     const postalCodes = new Map();
 
     for (const item of picked) {
-      if (
-        /requested place/i.test(item.title || "") ||
-        /place was not in the request/i.test(
-          `${item.venue || ""} ${item.address || ""}`,
-        )
-      ) {
-        continue;
-      }
       const categoryId = await categoryIdFor(client, item.categoryCode);
       if (!categoryId) {
         await client.query("ROLLBACK");
@@ -611,9 +603,7 @@ draftsRouter.post("/", requireRank("moderator"), async (req, res) => {
       limit: draftCatalogLimit,
       message:
         created > 0
-          ? source === "web_search"
-            ? "Drafts saved for review from public pages. They are not published."
-            : "Drafts saved for review. They are not published."
+          ? `Drafts saved for review: ${[...activities, ...events].map((item) => item.title).join(", ")}. They are not published.`
           : "Nothing new was saved. Matching listings are already waiting for review or already published.",
       activities,
       events,
