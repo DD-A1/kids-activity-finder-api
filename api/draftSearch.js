@@ -15,7 +15,11 @@ import { readPlace, isRoundupTitle } from "./draftCatalog.js";
 const searchTimeoutMs = 6000;
 const pageTimeoutMs = 4000;
 const maxPageBytes = 400000;
-const maxListings = 6;
+const maxListings = 30;
+const maxSearchPages = 15;
+const maxPagesOpened = 45;
+const maxChildLinks = 30;
+const maxListingsPerPage = 15;
 const userAgent = "ZenGoPlayDrafts/1.0 (staff draft lookup of public pages)";
 
 const categoryWords = [
@@ -482,7 +486,7 @@ const skipAnchor =
 export const childPageLinks = (html, pageUrl) => {
   const found = [];
   const add = (href, label) => {
-    if (found.length >= 8) return;
+    if (found.length >= maxChildLinks) return;
     const text = decodeText(label);
     if (
       text.length < 3 ||
@@ -568,7 +572,7 @@ export const listingsFromHtml = (html, pageUrl, requestPlace) => {
   const fromLd = jsonLdNodes(page)
     .map((node) => draftFromNode(node, pageUrl, requestPlace))
     .filter(Boolean);
-  if (fromLd.length > 0) return fromLd.slice(0, 3);
+  if (fromLd.length > 0) return fromLd.slice(0, maxListingsPerPage);
 
   const description =
     metaContent(page, "og:description") || metaContent(page, "description");
@@ -734,7 +738,7 @@ export const listingsFromPlaces = (payload, requestPlace) => {
 const resultLinks = (html) => {
   const links = [];
   const add = (href) => {
-    if (!href || links.length >= 4) return;
+    if (!href || links.length >= maxSearchPages) return;
     const raw = href.replace(/&amp;/g, "&");
     const absolute = raw.startsWith("//") ? `https:${raw}` : raw;
     let target = absolute;
@@ -942,7 +946,7 @@ const uniqueListings = (items) => {
 };
 
 const draftsFromPage = async (link, place, depth, seen) => {
-  if (!link || seen.has(link) || seen.size >= 8) return [];
+  if (!link || seen.has(link) || seen.size >= maxPagesOpened) return [];
   seen.add(link);
   const html = await fetchText(link, pageTimeoutMs);
   if (!html) return [];
@@ -951,7 +955,7 @@ const draftsFromPage = async (link, place, depth, seen) => {
       depth === 0
         ? childPageLinks(html, link)
             .filter((child) => !seen.has(child))
-            .slice(0, 6)
+            .slice(0, maxChildLinks)
         : [];
     const opened = (
       await Promise.all(
