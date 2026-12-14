@@ -78,7 +78,9 @@ providersRouter.get("/mine", async (req, res) => {
     return res.json({ providers: result.rows });
   } catch (error) {
     console.error("Provider list error:", error);
-    return res.status(500).json({ error: "Unable to load provider applications." });
+    return res
+      .status(500)
+      .json({ error: "Unable to load provider applications." });
   }
 });
 
@@ -145,7 +147,9 @@ providersRouter.post("/", async (req, res) => {
   } catch (error) {
     await client.query("ROLLBACK");
     console.error("Provider application error:", error);
-    return res.status(500).json({ error: "Unable to submit the provider application." });
+    return res
+      .status(500)
+      .json({ error: "Unable to submit the provider application." });
   } finally {
     client.release();
   }
@@ -167,8 +171,18 @@ export const loadRoles = async (userId) => {
        AND revoked_at IS NULL`,
     [userId],
   );
-  const roles = result.rows.map((row) => row.role_code);
-  const rank = roles.reduce((highest, role) => Math.max(highest, rankOf[role] ?? 0), 0);
+  const roles = result.rows
+    .map((row) =>
+      String(row.role_code || "")
+        .trim()
+        .toLowerCase()
+        .replaceAll(" ", "_"),
+    )
+    .filter(Boolean);
+  const rank = roles.reduce(
+    (highest, role) => Math.max(highest, rankOf[role] ?? 0),
+    0,
+  );
   return { roles, rank };
 };
 
@@ -176,7 +190,9 @@ export const requireRank = (minimumRole) => async (req, res, next) => {
   try {
     const access = await loadRoles(req.user.id);
     if (access.rank < rankOf[minimumRole]) {
-      return res.status(403).json({ error: "You do not have access to this task." });
+      return res
+        .status(403)
+        .json({ error: "You do not have access to this task." });
     }
     req.access = access;
     return next();
@@ -220,14 +236,18 @@ providersRouter.get("/pending", requireRank("admin"), async (req, res) => {
     return res.json({ providers: result.rows });
   } catch (error) {
     console.error("Pending provider list error:", error);
-    return res.status(500).json({ error: "Unable to load pending applications." });
+    return res
+      .status(500)
+      .json({ error: "Unable to load pending applications." });
   }
 });
 
 providersRouter.patch("/:id/review", requireRank("admin"), async (req, res) => {
   const status = blankToNull(req.body.approval_status);
   if (status !== "APPROVED" && status !== "REJECTED") {
-    return res.status(400).json({ error: "Status must be APPROVED or REJECTED." });
+    return res
+      .status(400)
+      .json({ error: "Status must be APPROVED or REJECTED." });
   }
 
   const client = await db.connect();
