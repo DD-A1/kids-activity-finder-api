@@ -1323,11 +1323,76 @@ const moreListingPages = (html, pageUrl) => {
   return found;
 };
 
+const classCardPages = (html, pageUrl) => {
+  let current;
+  try {
+    current = new URL(pageUrl);
+  } catch {
+    return [];
+  }
+  const parts = current.pathname.split("/").filter(Boolean);
+  if (parts.length < 2) return [];
+  const parent = parts.slice(0, -1).join("/");
+  const found = [];
+  const tags =
+    String(html || "").match(/<a\b[^>]*href=["'][^"']+["'][^>]*>/gi) || [];
+  for (const tag of tags) {
+    const href = (tag.match(/\bhref=["']([^"']+)["']/i) || [])[1];
+    const url = publicUrl(href, pageUrl);
+    if (!url) continue;
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch {
+      continue;
+    }
+    if (parsed.hostname !== current.hostname) continue;
+    const path = parsed.pathname.replace(/\/$/, "");
+    const currentPath = current.pathname.replace(/\/$/, "");
+    if (!path.startsWith(`/${parent}/`) || path === currentPath) continue;
+    const slug = path.slice(parent.length + 2);
+    if (!slug || slug.includes("/")) continue;
+    const next = `${parsed.origin}${path}/`;
+    if (found.includes(next)) continue;
+    found.push(next);
+    if (found.length >= 30) break;
+  }
+  return found;
+};
+
+const filledCard = (item) =>
+  Boolean(
+    item?.date &&
+    item.startTime &&
+    item.priceKnown === true &&
+    String(item.age || "").trim() &&
+    item.minimumAgeMonths !== null &&
+    item.minimumAgeMonths !== undefined,
+  );
+
 const draftsFromPage = async (link, place, depth, seen) => {
   if (!link || seen.has(link) || seen.size >= maxPagesOpened) return [];
   seen.add(link);
   const html = await fetchText(link, pageTimeoutMs);
   if (!html) return [];
+  const listed = listingsFromHtml(html, link, place);
+  if (listed.some(filledCard)) {
+    let rows = listed;
+    if (depth === 0) {
+      const more = classCardPages(html, link).filter((url) => !seen.has(url));
+      const extras = [];
+      for (let index = 0; index < more.length; index += 6) {
+        const batch = await Promise.all(
+          more
+            .slice(index, index + 6)
+            .map((url) => draftsFromPage(url, place, depth + 1, seen)),
+        );
+        extras.push(...batch.flat());
+      }
+      if (extras.length > 0) rows = [...listed, ...extras];
+    }
+    return tagPlace(rows, place);
+  }
   if (isRoundupTitle(pageTitleOf(html))) {
     const children =
       depth === 0
