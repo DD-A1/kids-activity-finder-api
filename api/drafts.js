@@ -287,7 +287,7 @@ const publishReady = (item) => {
     item.minimumAgeMonths !== null &&
     item.minimumAgeMonths !== undefined &&
     (/\d/.test(address) ||
-      /\b(park|center|centre|school|elementary|church|academy|library|museum|ymca|field|gym|pool|playground|club|studio|house)\b/i.test(
+      /\b(park|center|centre|school|elementary|church|academy|library|museum|ymca|field|gym|pool|playground|club|studio|house|gallery)\b/i.test(
         address,
       )) &&
     item.priceKnown === true &&

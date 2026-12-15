@@ -4,11 +4,8 @@ import { isRoundupTitle, readPlace } from "./draftCatalog.js";
 // The key is read from process.env.GEMINI_API_KEY and is not written here.
 // A missing key returns null so the existing public-page search still runs.
 
-const model = "gemini-2.5-flash";
-const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
 const maxListings = 30;
-const requestTimeoutMs = 45000;
-const imageTimeoutMs = 4000;
+const requestTimeoutMs = 60000;
 
 const categories = [
   [
@@ -43,7 +40,14 @@ const categoryCodes = new Set(categories.map(([code]) => code));
 const geminiKey = () => {
   const value = process.env.GEMINI_API_KEY;
   if (typeof value !== "string") return "";
-  return value.trim();
+  const trimmed = value.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
 };
 
 const clip = (value, max) => {
@@ -131,28 +135,78 @@ const categoryCode = (row, request) => {
 
 const clock24 = (value) => {
   const text = String(value || "").trim();
-  const ampm = text.match(/^(\d{1,2})(?::(\d{2}))?\s*(am|pm)$/i);
+  const ampm = text.match(/(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)/i);
   if (ampm) {
     let hour = Number(ampm[1]);
     const minute = ampm[2] || "00";
-    const suffix = ampm[3].toLowerCase();
-    if (hour > 12) return "";
+    const suffix = ampm[3].toLowerCase().replace(/\./g, "");
+    if (hour > 12 || Number(minute) > 59) return "";
     if (suffix === "pm" && hour < 12) hour += 12;
     if (suffix === "am" && hour === 12) hour = 0;
     return `${String(hour).padStart(2, "0")}:${minute}`;
   }
-  const plain = text.match(/^(\d{1,2}):(\d{2})$/);
+  const plain = text.match(/\b(\d{1,2}):(\d{2})(?::\d{2})?\b/);
   if (!plain) return "";
   const hour = Number(plain[1]);
-  if (hour > 23) return "";
+  if (hour > 23 || Number(plain[2]) > 59) return "";
   return `${String(hour).padStart(2, "0")}:${plain[2]}`;
 };
 
+const monthNumbers = {
+  jan: 1,
+  january: 1,
+  feb: 2,
+  february: 2,
+  mar: 3,
+  march: 3,
+  apr: 4,
+  april: 4,
+  may: 5,
+  jun: 6,
+  june: 6,
+  jul: 7,
+  july: 7,
+  aug: 8,
+  august: 8,
+  sep: 9,
+  sept: 9,
+  september: 9,
+  oct: 10,
+  october: 10,
+  nov: 11,
+  november: 11,
+  dec: 12,
+  december: 12,
+};
+
+const isoDay = (year, month, day) => {
+  if (month < 1 || month > 12 || day < 1 || day > 31) return "";
+  const date = new Date(Date.UTC(year, month - 1, day));
+  if (
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day
+  )
+    return "";
+  return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+};
+
 const isoDate = (value) => {
-  const match = String(value || "")
-    .trim()
-    .match(/^(\d{4}-\d{2}-\d{2})/);
-  return match ? match[1] : "";
+  const text = String(value || "").trim();
+  const iso = text.match(/(\d{4})-(\d{2})-(\d{2})/);
+  if (iso) return isoDay(Number(iso[1]), Number(iso[2]), Number(iso[3]));
+  const named = text.match(
+    /\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(\d{1,2})(?:st|nd|rd|th)?(?:,)?\s+(\d{4})\b/i,
+  );
+  if (named)
+    return isoDay(
+      Number(named[3]),
+      monthNumbers[named[1].toLowerCase()],
+      Number(named[2]),
+    );
+  const us = text.match(/\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/);
+  if (us) return isoDay(Number(us[3]), Number(us[1]), Number(us[2]));
+  return "";
 };
 
 const ageFromText = (text) => {
@@ -187,6 +241,15 @@ const ageFromText = (text) => {
       minimumAgeMonths: Number(months[1]),
       maximumAgeMonths: null,
       age: `Ages ${months[1]} months and up.`,
+    };
+  }
+  if (/\ball ages\b/i.test(value))
+    return { minimumAgeMonths: 0, maximumAgeMonths: null, age: "All ages." };
+  if (/\b(kids?|children|child|youth|family)\b/i.test(value)) {
+    return {
+      minimumAgeMonths: 0,
+      maximumAgeMonths: 12 * 12 + 11,
+      age: "Children.",
     };
   }
   return null;
@@ -230,29 +293,29 @@ const ageFromMonths = (minimum, maximum) => {
 
 const childAges = (ages, title) => {
   if (!ages) return false;
-  const text = `${title} ${ages.age}`;
   if (/\badults?\b/i.test(title) && /all ages/i.test(ages.age)) return false;
   if (ages.minimumAgeMonths >= 18 * 12) return false;
   if (ages.maximumAgeMonths === null || ages.maximumAgeMonths === undefined) {
     return ages.minimumAgeMonths <= 14 * 12;
   }
   return (
-    ages.maximumAgeMonths <= 18 * 12 + 11 &&
-    ages.minimumAgeMonths < 18 * 12 &&
-    /\b(child|children|kids?|youth|ages?|toddler|preschool|infant|family)\b/i.test(
-      text,
-    )
+    ages.maximumAgeMonths <= 18 * 12 + 11 && ages.minimumAgeMonths < 18 * 12
   );
 };
 
 const priceAmount = (row) => {
-  const raw = row?.priceAmount ?? row?.price;
+  const raw = row?.priceAmount ?? row?.price ?? row?.cost;
   if (raw === undefined || raw === null || String(raw).trim() === "")
     return null;
-  if (/^free$/i.test(String(raw).trim())) return 0;
-  const amount = Number(String(raw).replace(/[$,]/g, ""));
-  if (!Number.isFinite(amount) || amount < 0) return null;
-  return amount;
+  const text = String(raw).trim();
+  if (/\bfree\b/i.test(text) && !/\$?\d/.test(text)) return 0;
+  const amount = Number(text.replace(/[$,]/g, ""));
+  if (Number.isFinite(amount) && amount >= 0) return amount;
+  const found = text.match(/\$?\s*(\d+(?:\.\d{1,2})?)/);
+  if (!found) return /\bfree\b/i.test(text) ? 0 : null;
+  const parsed = Number(found[1]);
+  if (!Number.isFinite(parsed) || parsed < 0) return null;
+  return parsed;
 };
 
 const addressOk = (address) => {
@@ -295,24 +358,64 @@ const alreadySaved = (item, blocked) => {
   );
 };
 
-const parsePayload = (text) => {
-  const raw = String(text || "").trim();
-  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const body = fenced ? fenced[1].trim() : raw;
-  const objectAt = body.indexOf("{");
-  const arrayAt = body.indexOf("[");
-  let slice = body;
-  if (objectAt >= 0 && (arrayAt < 0 || objectAt < arrayAt))
-    slice = body.slice(objectAt);
-  else if (arrayAt >= 0) slice = body.slice(arrayAt);
-  const end = slice.trim().startsWith("[")
-    ? slice.lastIndexOf("]")
-    : slice.lastIndexOf("}");
-  if (end >= 0) slice = slice.slice(0, end + 1);
-  const parsed = JSON.parse(slice);
+const listingsIn = (parsed) => {
   if (Array.isArray(parsed)) return parsed;
   if (Array.isArray(parsed?.listings)) return parsed.listings;
+  if (Array.isArray(parsed?.events)) return parsed.events;
+  if (Array.isArray(parsed?.activities)) return parsed.activities;
   return [];
+};
+
+const balancedSlices = (text) => {
+  const slices = [];
+  const closers = { "{": "}", "[": "]" };
+  for (let start = 0; start < text.length; start += 1) {
+    const closer = closers[text[start]];
+    if (!closer) continue;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let index = start; index < text.length; index += 1) {
+      const char = text[index];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (char === "\\") escaped = true;
+        else if (char === '"') inString = false;
+        continue;
+      }
+      if (char === '"') inString = true;
+      else if (char === text[start]) depth += 1;
+      else if (char === closer) {
+        depth -= 1;
+        if (depth === 0) {
+          slices.push(text.slice(start, index + 1));
+          break;
+        }
+      }
+    }
+  }
+  return slices;
+};
+
+const parsePayload = (text) => {
+  const raw = String(text || "").trim();
+  if (!raw) return [];
+  const fenced = [...raw.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)].map(
+    (match) => match[1],
+  );
+  const sources = fenced.length ? fenced : [raw];
+  let best = [];
+  for (const source of sources) {
+    for (const slice of balancedSlices(source)) {
+      try {
+        const rows = listingsIn(JSON.parse(slice));
+        if (rows.length > best.length) best = rows;
+      } catch {
+        // A note can contain braces that are not the listing JSON.
+      }
+    }
+  }
+  return best;
 };
 
 const listingFromRow = (row, request, place, today) => {
@@ -407,59 +510,77 @@ export const draftsFromGeminiText = (text, request, savedRows = []) => {
   return ready;
 };
 
-const imageResponds = async (url) => {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), imageTimeoutMs);
-  try {
-    const response = await fetch(url, {
-      method: "HEAD",
-      redirect: "follow",
-      signal: controller.signal,
-      headers: { "User-Agent": "ZenGoPlayDrafts/1.0" },
-    });
-    if (!response.ok) return false;
-    const type = String(response.headers.get("content-type") || "");
-    return type.startsWith("image/") && type !== "image/svg+xml";
-  } catch {
-    return false;
-  } finally {
-    clearTimeout(timer);
-  }
-};
-
-const promptFor = (request, savedRows, place) => {
+const promptFor = (request, place) => {
   const today = new Date().toISOString().slice(0, 10);
   const where = place?.label || place?.city || "the place named in the request";
   const named = namedCategories(request);
   const categoryLine = named.length
     ? `Use only these categories: ${named.join(", ")}.`
     : `Choose one category for each listing: ${[...categoryCodes].join(", ")}.`;
-  const skipped = (savedRows || [])
-    .slice(0, 80)
-    .map((row) => {
-      const title = clip(row?.title, 120);
-      const link = clip(row?.link || row?.registrationUrl, 180);
-      return [title, link].filter(Boolean).join(" | ");
-    })
-    .filter(Boolean);
   return [
     "Find real children's activities or events for a parent.",
     `Request: ${request}`,
     `Place: ${where}.`,
     categoryLine,
-    `Today is ${today}. Keep a listing only when a public page states every field: category, date (YYYY-MM-DD, today or later), start time, age, street or venue address, price (0 when free), https link, and https picture.`,
-    "Return at most 30 listings. Omit a listing when any field is missing. Do not invent a date, time, age, price, address, link, or picture.",
-    "Children only. Skip adult events.",
-    skipped.length
-      ? `Skip these titles and links. They are already pending, published, or rejected: ${skipped.join("; ")}.`
-      : "Skip any listing that is already pending, published, or rejected.",
-    'Reply with JSON only: {"listings":[{"title":"","kind":"activity","category":"SPORTS","date":"YYYY-MM-DD","startTime":"HH:MM","endTime":"","age":"Ages 5 through 12 years.","venue":"","address":"","city":"","postalCode":"","priceAmount":0,"link":"https://","imageUrl":"https://"}]}',
+    `Today is ${today}. Return up to 30 listings. Each listing needs a category, a date on or after today, a start time, an age, a street or venue address in that place, a price (0 when free), an https page link, and an https picture link.`,
+    "Use dates as YYYY-MM-DD and times as HH:MM. Children only. Skip adult events.",
+    'Reply with JSON only, in this shape: {"listings":[{"title":"","category":"SPORTS","date":"YYYY-MM-DD","startTime":"HH:MM","age":"Ages 6 through 10 years.","venue":"","address":"","city":"","priceAmount":0,"link":"","imageUrl":""}]}',
   ].join("\n");
 };
 
 const responseText = (payload) => {
   const parts = payload?.candidates?.[0]?.content?.parts || [];
-  return parts.map((part) => part?.text || "").join("\n");
+  const visible = parts.filter((part) => part?.text && part.thought !== true);
+  const chosen = visible.length ? visible : parts.filter((part) => part?.text);
+  return chosen.map((part) => part.text).join("\n");
+};
+
+const groundedBody = (request, place) => ({
+  contents: [{ role: "user", parts: [{ text: promptFor(request, place) }] }],
+  tools: [{ google_search: {} }],
+  generationConfig: { temperature: 0.2 },
+});
+
+const jsonBody = (request, place) => ({
+  contents: [{ role: "user", parts: [{ text: promptFor(request, place) }] }],
+  generationConfig: {
+    temperature: 0.2,
+    responseMimeType: "application/json",
+  },
+});
+
+const geminiModels = ["gemini-2.5-flash", "gemini-2.0-flash"];
+
+const callGemini = async (key, modelName, body, signal) => {
+  const response = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`,
+    {
+      method: "POST",
+      redirect: "follow",
+      signal,
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": key,
+      },
+      body: JSON.stringify(body),
+    },
+  );
+  return response;
+};
+
+const listingsFromResponse = async (response, request, savedRows) => {
+  if (!response.ok) {
+    await response.text().catch(() => "");
+    console.error("Gemini draft search error:", response.status);
+    return { status: response.status, listings: [] };
+  }
+  const payload = await response.json();
+  const listings = draftsFromGeminiText(
+    responseText(payload),
+    request,
+    savedRows,
+  );
+  return { status: response.status, listings };
 };
 
 export const searchGeminiDrafts = async (request, savedRows = []) => {
@@ -470,41 +591,35 @@ export const searchGeminiDrafts = async (request, savedRows = []) => {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), requestTimeoutMs);
   try {
-    const response = await fetch(endpoint, {
-      method: "POST",
-      redirect: "follow",
-      signal: controller.signal,
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": key,
-      },
-      body: JSON.stringify({
-        contents: [
-          {
-            role: "user",
-            parts: [{ text: promptFor(request, savedRows, place) }],
-          },
-        ],
-        tools: [{ google_search: {} }],
-        generationConfig: { temperature: 0.2 },
-      }),
-    });
-    if (!response.ok) {
-      console.error("Gemini draft search error:", response.status);
-      return [];
-    }
-    const payload = await response.json();
-    const ready = draftsFromGeminiText(
-      responseText(payload),
-      request,
-      savedRows,
+    let modelName = geminiModels[0];
+    let grounded = await callGemini(
+      key,
+      modelName,
+      groundedBody(request, place),
+      controller.signal,
     );
-    const confirmed = [];
-    for (const item of ready) {
-      if (confirmed.length >= maxListings) break;
-      if (await imageResponds(item.imageUrl)) confirmed.push(item);
+    if (grounded.status === 404) {
+      modelName = geminiModels[1];
+      grounded = await callGemini(
+        key,
+        modelName,
+        groundedBody(request, place),
+        controller.signal,
+      );
     }
-    return confirmed;
+    const first = await listingsFromResponse(grounded, request, savedRows);
+    if (first.listings.length > 0) return first.listings.slice(0, maxListings);
+    if (first.status === 200 || first.status === 400) {
+      const plain = await callGemini(
+        key,
+        modelName,
+        jsonBody(request, place),
+        controller.signal,
+      );
+      const second = await listingsFromResponse(plain, request, savedRows);
+      return second.listings.slice(0, maxListings);
+    }
+    return [];
   } catch (error) {
     const message = String(error?.message || "Gemini request failed")
       .split(key)
