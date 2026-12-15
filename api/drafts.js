@@ -12,7 +12,8 @@ import { searchGeminiDrafts } from "./geminiDrafts.js";
 // Events stay status PENDING_REVIEW.
 // Nothing here publishes a listing or writes user_roles.
 // When process.env.GEMINI_API_KEY is set, the same request asks Gemini.
-// When that variable is missing, the public-page search is unchanged.
+// The public-page search always runs as well. Listings it finds are saved
+// even when Gemini is slow, empty, or errors. The key is not logged.
 
 export const draftsRouter = express.Router();
 draftsRouter.use(authenticateToken);
@@ -575,18 +576,45 @@ draftsRouter.post("/", requireRank("moderator"), async (req, res) => {
   } catch (error) {
     console.error("Saved listing lookup error:", error);
   }
+  const publicSearch = searchPublicDrafts(parsed.value, saved).catch(
+    (error) => {
+      console.error("Staff draft search error:", error);
+      return [];
+    },
+  );
+  let geminiRows = [];
   try {
     const gemini = await searchGeminiDrafts(parsed.value, saved);
-    const found = Array.isArray(gemini)
-      ? gemini
-      : await searchPublicDrafts(parsed.value, saved);
-    if (found.length > 0) {
-      const titles = saved.map((row) => row.title);
-      picked = selectNewDrafts(found, titles).create.filter(publishReady);
-      source = Array.isArray(gemini) ? "gemini" : "web_search";
-    }
+    geminiRows = Array.isArray(gemini) ? gemini : [];
   } catch (error) {
-    console.error("Staff draft search error:", error);
+    console.error("Gemini draft search error:", error);
+  }
+  const found = await publicSearch;
+  const seen = new Set();
+  const addListing = (item) => {
+    const title = String(item?.title || "")
+      .trim()
+      .toLowerCase();
+    const link = String(item?.registrationUrl || "")
+      .trim()
+      .toLowerCase();
+    if (!title) return;
+    const key = `${title}|${link}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    picked.push(item);
+  };
+  for (const item of Array.isArray(found) ? found : []) addListing(item);
+  if (picked.length > 0) source = "web_search";
+  if (picked.length < 30) {
+    const titles = saved.map((row) => row.title);
+    for (const item of selectNewDrafts(geminiRows, titles).create.filter(
+      publishReady,
+    )) {
+      if (picked.length >= 30) break;
+      addListing(item);
+    }
+    if (source === "none" && picked.length > 0) source = "gemini";
   }
   if (picked.length === 0) {
     return res.json({
