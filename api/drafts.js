@@ -573,13 +573,13 @@ draftsRouter.post("/", requireRank("moderator"), async (req, res) => {
   } catch (error) {
     console.error("Saved listing lookup error:", error);
   }
-  const searchDeadline = Date.now() + 16000;
+  const searchDeadline = Date.now() + 34000;
   let found = [];
   try {
     found = await Promise.race([
       searchPublicDrafts(parsed.value, saved, searchDeadline),
       new Promise((resolve) => {
-        setTimeout(() => resolve(null), 28000);
+        setTimeout(() => resolve(null), 45000);
       }),
     ]);
   } catch (error) {

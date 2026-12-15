@@ -102,6 +102,9 @@ const blockedHosts = [
   "tiktok.com",
   "twitter.com",
   "x.com",
+  "yelp.com",
+  "pinterest.com",
+  "reddit.com",
 ];
 
 const clip = (value, max) => {
@@ -1773,33 +1776,60 @@ const categoryChoices = [
   ],
   [
     "EDUCATION",
-    ["education", "learning"],
-    ["kids educational classes", "children's learning events"],
+    ["education", "educational", "learning"],
+    [
+      "kids educational classes",
+      "children's learning events",
+      "kids tutoring classes",
+    ],
   ],
   [
     "ARTS_AND_CRAFTS",
-    ["arts and crafts", "arts", "crafts"],
-    ["kids art classes", "children's arts and crafts events"],
+    ["arts and crafts", "arts", "art", "crafts", "craft", "painting"],
+    [
+      "kids art classes",
+      "children's arts and crafts events",
+      "kids painting classes",
+      "kids craft classes",
+    ],
   ],
   [
     "MUSIC",
-    ["music", "choir", "piano"],
-    ["kids music classes", "children's music events"],
+    ["music", "choir", "piano", "singing"],
+    [
+      "kids music classes",
+      "children's music events",
+      "kids piano classes",
+      "kids choir classes",
+    ],
   ],
   [
     "RECREATION",
     ["recreation", "playground", "zoo", "aquarium"],
-    ["kids playground events", "children's zoo and aquarium"],
+    [
+      "kids playground events",
+      "children's zoo and aquarium",
+      "kids zoo events",
+    ],
   ],
   [
     "READING_AND_LITERACY",
-    ["reading", "literacy", "storytime", "story time"],
-    ["children's storytime", "kids library storytime events"],
+    ["reading", "literacy", "storytime", "story time", "storytimes"],
+    [
+      "children's storytime",
+      "kids library storytime events",
+      "kids reading classes",
+    ],
   ],
   [
     "STEM_AND_TECHNOLOGY",
-    ["stem", "science", "technology"],
-    ["kids science classes", "children's STEM events"],
+    ["stem", "science", "technology", "coding", "robotics"],
+    [
+      "kids science classes",
+      "children's STEM events",
+      "kids coding classes",
+      "kids robotics classes",
+    ],
   ],
 ];
 
@@ -2009,12 +2039,14 @@ export const searchPublicDrafts = async (
   const seenLinks = new Set();
   const ready = [];
   const categories = namedCategories(request);
+  let started = false;
+  const stopSearch = () => outOfTime(deadline) && started;
   try {
     for (const query of queriesFor(place, categories)) {
       if (
         ready.length >= maxListings ||
         seenLinks.size >= maxPagesOpened ||
-        outOfTime(deadline)
+        stopSearch()
       )
         break;
       const links = await duckLinks(query);
@@ -2023,9 +2055,10 @@ export const searchPublicDrafts = async (
         index < links.length &&
         ready.length < maxListings &&
         seenLinks.size < maxPagesOpened &&
-        !outOfTime(deadline);
+        !stopSearch();
         index += 4
       ) {
+        started = true;
         const pages = await Promise.all(
           links
             .slice(index, index + 4)
@@ -2061,7 +2094,7 @@ export const searchPublicDrafts = async (
       index < directoryLinks(place, categories).length &&
       ready.length < maxListings &&
       seenLinks.size < maxPagesOpened &&
-      !outOfTime(deadline);
+      !stopSearch();
       index += 1
     ) {
       const pages = await draftsFromPage(
