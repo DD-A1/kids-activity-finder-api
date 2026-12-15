@@ -20,7 +20,9 @@ import { requireRole } from "../middleware/requireRole.js";
 // A blank age range on an activity matches every age, and every event does too.
 // is_free is not a column. A null price_amount is returned as is_free true.
 // Parent reviews use reviews.external_event_id. They are not event_review_records.
-// PATCH /:id/review remains the moderator publication decision.
+// PATCH /:id/review remains the moderator publication decision for drafts.
+// PATCH /:id/unpublish sets a PUBLISHED event to REJECTED. The row stays.
+// GET /live lists published events for moderator, admin, and super_admin.
 
 export const eventsRouter = express.Router();
 
@@ -652,6 +654,23 @@ eventsRouter.patch("/:id/category", async (req, res) => {
   }
 });
 
+eventsRouter.get("/live", requireRank("moderator"), async (req, res) => {
+  try {
+    const result = await db.query(
+      `SELECT ${eventColumns},
+              ${eventImageColumn},
+              ${eventCategoryColumns}
+       FROM external_events
+       WHERE status = 'PUBLISHED'
+       ORDER BY event_date, created_at DESC`,
+    );
+    return res.json({ events: result.rows.map(present) });
+  } catch (error) {
+    console.error("Published event list for staff error:", error);
+    return res.status(500).json({ error: "Unable to load published events." });
+  }
+});
+
 eventsRouter.get("/pending", requireRank("moderator"), async (req, res) => {
   try {
     const result = await db.query(
@@ -735,6 +754,70 @@ eventsRouter.patch(
       console.error("Event review error:", error);
       return res.status(500).json({
         error: error.message || "Unable to review the event.",
+      });
+    } finally {
+      client.release();
+    }
+  },
+);
+
+eventsRouter.patch(
+  "/:id/unpublish",
+  requireRank("moderator"),
+  async (req, res) => {
+    const eventId = readEventId(req.params.id);
+    if (!eventId) {
+      return res.status(404).json({ error: "Published event was not found." });
+    }
+
+    const client = await db.connect();
+
+    try {
+      await client.query("BEGIN");
+      const result = await client.query(
+        `UPDATE external_events
+       SET status = 'REJECTED'
+       WHERE id = $1::bigint
+         AND status = 'PUBLISHED'
+       RETURNING ${eventColumns}`,
+        [eventId],
+      );
+      if (result.rowCount === 0) {
+        await client.query("ROLLBACK");
+        return res
+          .status(404)
+          .json({ error: "Published event was not found." });
+      }
+
+      await client.query(
+        `INSERT INTO event_review_records (
+         external_event_id,
+         reviewer_user_id,
+         decision
+       )
+       VALUES ($1, $2, 'REJECTED')`,
+        [eventId, req.user.id],
+      );
+
+      await client.query(
+        `INSERT INTO event_change_history (
+         external_event_id,
+         actor_user_id,
+         change_source,
+         change_summary
+       )
+       VALUES ($1, $2, 'REVIEW', 'Removed from the public site. Status set to REJECTED.')`,
+        [eventId, req.user.id],
+      );
+
+      await client.query("COMMIT");
+      return res.json({ event: present(result.rows[0]) });
+    } catch (error) {
+      await client.query("ROLLBACK");
+      console.error("Event unpublish error:", error);
+      return res.status(500).json({
+        error:
+          error.message || "Unable to remove the event from the public site.",
       });
     } finally {
       client.release();
