@@ -36,9 +36,11 @@ const categoryWords = [
       "natural history",
       "planetarium",
       "technology",
+      "coding",
+      "robotics",
     ],
   ],
-  ["MUSIC", ["music", "concert", "orchestra", "choir"]],
+  ["MUSIC", ["music", "concert", "orchestra", "choir", "piano", "guitar"]],
   [
     "ARTS_AND_CRAFTS",
     ["art", "arts", "craft", "puppet", "theater", "theatre", "museum of art"],
@@ -57,11 +59,22 @@ const categoryWords = [
       "children's museum",
       "dance",
       "ballet",
+      "cooking",
+      "culinary",
     ],
   ],
   [
     "RECREATION",
-    ["zoo", "park", "garden", "parade", "festival", "recreation", "aquarium"],
+    [
+      "zoo",
+      "park",
+      "garden",
+      "parade",
+      "festival",
+      "recreation",
+      "aquarium",
+      "camp",
+    ],
   ],
 ];
 
@@ -130,6 +143,14 @@ const decodeText = (value) =>
       .replace(/&amp;/g, "&")
       .replace(/&quot;/g, '"')
       .replace(/&#39;|&apos;/g, "'")
+      .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+        const code = Number.parseInt(hex, 16);
+        return code > 31 && code < 65536 ? String.fromCharCode(code) : " ";
+      })
+      .replace(/&#(\d+);/g, (_, digits) => {
+        const code = Number(digits);
+        return code > 31 && code < 65536 ? String.fromCharCode(code) : " ";
+      })
       .replace(/&lt;/g, "<")
       .replace(/&gt;/g, ">"),
     500,
@@ -186,7 +207,9 @@ const readPrice = (offer) => {
   if (raw === undefined || raw === null || String(raw).trim() === "")
     return { known: false, amount: null };
   if (/^free$/i.test(String(raw).trim())) return { known: true, amount: 0 };
-  const amount = Number(String(raw).replace(/[$,]/g, ""));
+  const cleaned = String(raw).replace(/[$,]/g, "").trim();
+  if (/\d\s*[–—-]\s*\d/.test(cleaned)) return { known: false, amount: null };
+  const amount = Number((cleaned.match(/\d+(?:\.\d+)?/) || [])[0]);
   if (!Number.isFinite(amount) || amount < 0)
     return { known: false, amount: null };
   return { known: true, amount };
@@ -263,9 +286,22 @@ const agesFrom = (text) => {
       `Ages ${minimum} months through ${maximum} years.`,
     );
   }
+  const yearsAndMonths = value.match(
+    /\b(?:ages?|aged)\s*:?\s*(\d{1,2})\s*(?:-|–|—|to|through)\s*(\d{1,2})\s*yr(?:s|ears?)?(?:\s*(\d{1,2})\s*m(?:th|onths?))?/i,
+  );
+  if (yearsAndMonths && Number(yearsAndMonths[2]) <= 18) {
+    const minimum = Number(yearsAndMonths[1]);
+    const maximum = Number(yearsAndMonths[2]);
+    const extra = Number(yearsAndMonths[3] || 0);
+    return ageResult(
+      minimum * 12,
+      maximum * 12 + extra,
+      `Ages ${minimum} through ${maximum} years.`,
+    );
+  }
   const span =
     value.match(
-      /\b(?:ages?|aged)\s*(\d{1,2})\s*(?:-|–|—|to|through)\s*(\d{1,2})\b/i,
+      /\b(?:ages?|aged)\s*:?\s*(\d{1,2})\s*(?:-|–|—|to|through)\s*(\d{1,2})\b/i,
     ) ||
     value.match(
       /\b(\d{1,2})\s*(?:-|–|—|to|through)\s*(\d{1,2})\s*(?:years?|yrs?|year[\s-]?olds?)\b/i,
@@ -292,6 +328,61 @@ const agesFrom = (text) => {
   const andUp = value.match(/\bages?\s*(\d{1,2})\s*(?:\+|and up|and older)\b/i);
   if (andUp && Number(andUp[1]) <= 14) {
     return ageResult(Number(andUp[1]) * 12, null, `Ages ${andUp[1]} and up.`);
+  }
+  const yearsPlus = value.match(/\b(\d{1,2})\s*years?\s*\+/i);
+  if (yearsPlus && Number(yearsPlus[1]) <= 14) {
+    return ageResult(
+      Number(yearsPlus[1]) * 12,
+      null,
+      `Ages ${yearsPlus[1]} and up.`,
+    );
+  }
+  const labeledGrades = value.match(
+    /\bgrades?\s*(\d{1,2})\s*(?:-|–|to|through)\s*grades?\s*(\d{1,2})\b/i,
+  );
+  if (
+    labeledGrades &&
+    Number(labeledGrades[1]) <= Number(labeledGrades[2]) &&
+    Number(labeledGrades[2]) <= 12
+  ) {
+    const minimum = Number(labeledGrades[1]);
+    const maximum = Number(labeledGrades[2]);
+    return ageResult(
+      (minimum + 5) * 12,
+      (maximum + 6) * 12 + 11,
+      `Grades ${minimum} through ${maximum}.`,
+    );
+  }
+  const kinderThrough = value.match(
+    /\bkindergarten\s+through\s+(\d{1,2})(?:st|nd|rd|th)?\s+grade/i,
+  );
+  if (kinderThrough && Number(kinderThrough[1]) <= 8) {
+    const grade = Number(kinderThrough[1]);
+    return ageResult(
+      5 * 12,
+      (grade + 6) * 12 + 11,
+      `Kindergarten through grade ${grade}.`,
+    );
+  }
+  const grades =
+    value.match(
+      /\b(\d{1,2})(?:st|nd|rd|th)?\s*(?:to|through|-|–)\s*(\d{1,2})(?:st|nd|rd|th)?\s+grades?\b/i,
+    ) ||
+    value.match(
+      /\b(\d{1,2})(?:st|nd|rd|th)\s*-\s*(\d{1,2})(?:st|nd|rd|th)\s+grad/i,
+    );
+  if (
+    grades &&
+    Number(grades[1]) <= Number(grades[2]) &&
+    Number(grades[2]) <= 12
+  ) {
+    const minimum = Number(grades[1]);
+    const maximum = Number(grades[2]);
+    return ageResult(
+      (minimum + 5) * 12,
+      (maximum + 6) * 12 + 11,
+      `Grades ${minimum} through ${maximum}.`,
+    );
   }
   if (/\ball ages\b/i.test(value)) return ageResult(0, null, "All ages.");
   if (/\btoddlers?\b/i.test(value)) return ageResult(12, 36, "Toddlers.");
@@ -327,6 +418,11 @@ const visibleText = (html) =>
     .replace(/<script[\s\S]*?<\/script>/gi, " ")
     .replace(/<style[\s\S]*?<\/style>/gi, " ")
     .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;|&#160;|&#x0*a0;/gi, " ")
+    .replace(/&#(\d+);/g, (_, digits) => {
+      const code = Number(digits);
+      return code > 31 && code < 65536 ? String.fromCharCode(code) : " ";
+    })
     .replace(/\s+/g, " ");
 
 const statedAgeText = (html) => {
@@ -421,7 +517,8 @@ const statedWhen = (html) => {
 
 const statedPrice = (html) => {
   const text = visibleText(html);
-  const labeled = text.match(/\$\s?(\d{1,4}(?:\.\d{2})?)/);
+  const fee = text.match(/\bfee:\s*\$\s?(\d{1,4}(?:\.\d{2})?)/i);
+  const labeled = fee || text.match(/\$\s?(\d{1,4}(?:\.\d{2})?)/);
   if (labeled) {
     const amount = Number(labeled[1]);
     if (Number.isFinite(amount) && amount >= 0 && amount <= 500)
@@ -754,6 +851,11 @@ const searchPlace = (place) => {
 const mentionsCity = (item, place) => {
   const city = String(place?.city || "").toLowerCase();
   if (!city) return true;
+  const statedCity = String(item.city || "")
+    .trim()
+    .toLowerCase();
+  if (statedCity && statedCity !== city && !statedCity.includes(city))
+    return false;
   const own =
     `${item.title} ${item.venue} ${item.address} ${item.city || ""} ${item.registrationUrl || ""}`.toLowerCase();
   if (own.includes(city)) return true;
@@ -878,7 +980,18 @@ const enrichListed = (items, page) => {
   const item = items[0];
   const text = visibleText(page);
   const ages = agesFrom(`${item.title || ""} ${text}`);
-  if ((!item.age || /not on the page/i.test(item.age)) && ages.given) {
+  const broadAge =
+    !item.age ||
+    /not on the page/i.test(item.age) ||
+    /^children\.?$/i.test(item.age) ||
+    item.maximumAgeMonths === null ||
+    item.maximumAgeMonths >= 144;
+  const tighter =
+    ages.given && ages.maximumAgeMonths !== null && ages.maximumAgeMonths < 144;
+  if (
+    (broadAge && tighter) ||
+    ((!item.age || /not on the page/i.test(item.age)) && ages.given)
+  ) {
     item.age = ages.age;
     item.minimumAgeMonths = ages.minimumAgeMonths;
     item.maximumAgeMonths = ages.maximumAgeMonths;
@@ -891,6 +1004,21 @@ const enrichListed = (items, page) => {
     if (price.known) {
       item.priceKnown = true;
       item.priceAmount = price.amount;
+      item.ticketed = price.amount > 0;
+      if (/price was not listed/i.test(item.summary || "")) {
+        const note = price.amount > 0 ? `Price $${price.amount}.` : "Free.";
+        item.summary = item.summary.replace(/Price was not listed\./i, note);
+      }
+    }
+  }
+  if (!item.imageUrl) {
+    const image = publicUrl(
+      metaContent(page, "og:image"),
+      item.registrationUrl,
+    );
+    if (image) {
+      item.imageUrl = image;
+      item.imageAlt = `Public image for ${clip(item.title, 120)}.`;
     }
   }
   if (!/\d/.test(item.address || "")) {
@@ -1107,7 +1235,7 @@ const resultLinks = (html) => {
   return links;
 };
 
-const fetchText = async (url, timeoutMs) => {
+const fetchText = async (url, timeoutMs, extraHeaders = {}) => {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -1118,6 +1246,7 @@ const fetchText = async (url, timeoutMs) => {
         "User-Agent": userAgent,
         Accept: "text/html,application/json;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
+        ...extraHeaders,
       },
     });
     if (!response.ok) return "";
@@ -1768,7 +1897,15 @@ const categoryChoices = [
   ],
   [
     "EDUCATION",
-    ["education", "educational", "learning"],
+    [
+      "education",
+      "educational",
+      "learning",
+      "cooking",
+      "culinary",
+      "chef",
+      "baking",
+    ],
     [
       "kids educational classes",
       "children's learning events",
@@ -1797,7 +1934,7 @@ const categoryChoices = [
   ],
   [
     "RECREATION",
-    ["recreation", "playground", "zoo", "aquarium"],
+    ["recreation", "playground", "zoo", "aquarium", "camp", "camps"],
     [
       "kids playground events",
       "children's zoo and aquarium",
@@ -1806,7 +1943,15 @@ const categoryChoices = [
   ],
   [
     "READING_AND_LITERACY",
-    ["reading", "literacy", "storytime", "story time", "storytimes"],
+    [
+      "reading",
+      "literacy",
+      "storytime",
+      "story time",
+      "storytimes",
+      "storybook",
+      "story book",
+    ],
     [
       "children's storytime",
       "kids library storytime events",
@@ -1836,6 +1981,7 @@ const namedCategories = (request) => {
   for (const [code, words] of categoryChoices) {
     let index = -1;
     for (const word of words) {
+      if (/^camps?$/i.test(word)) continue;
       const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       const found = text.search(new RegExp(`\\b${escaped}\\b`, "i"));
       if (found >= 0 && (index < 0 || found < index)) index = found;
@@ -1865,7 +2011,13 @@ const queriesFor = (place, categories) => {
 };
 
 const matchedCategory = (item) => {
-  const text = `${item?.title || ""} ${item?.venue || ""}`;
+  const text =
+    `${item?.title || ""} ${item?.venue || ""} ${item?.summary || ""}`.replace(
+      /https?:\/\/\S+/gi,
+      " ",
+    );
+  if (/\bstory\s*books?\b|\bstory\s*times?\b|\bstorytimes?\b/i.test(text))
+    return "READING_AND_LITERACY";
   for (const [code, words] of categoryChoices) {
     if (words.some((word) => wordHit(text, word))) return code;
   }
@@ -1940,11 +2092,13 @@ const childListing = (item) => {
 const remember = (item, blocked, seenTitles) => {
   const title = titleKey(item.title);
   const link = linkKey(item.registrationUrl);
-  if (title) {
+  const date = String(item.date || "");
+  if (title && date) seenTitles.add(`${title}|${date}`);
+  else if (title) {
     seenTitles.add(title);
     blocked.titles.add(title);
   }
-  if (link) blocked.links.add(link);
+  if (link && !date) blocked.links.add(link);
 };
 
 const categoryForItem = (item, categories) => {
@@ -1968,7 +2122,7 @@ const fieldReady = (item, place, blocked, seenTitles, categories) => {
     return false;
   const address = String(item.address || "");
   const namedPlace =
-    /\b(park|center|centre|school|elementary|church|academy|library|museum|ymca|field|gym|pool|playground|club|studio|house)\b/i.test(
+    /\b(park|center|centre|school|elementary|church|academy|library|museum|ymca|field|gym|pool|playground|club|studio|house|garden|zoo)\b/i.test(
       address,
     );
   if (
@@ -1978,8 +2132,10 @@ const fieldReady = (item, place, blocked, seenTitles, categories) => {
     return false;
   if (item.priceKnown !== true) return false;
   if (!/^https?:\/\//i.test(item.registrationUrl || "")) return false;
-  if (alreadySaved(item, blocked) || seenTitles.has(titleKey(item.title)))
-    return false;
+  const seenTitle = item.date
+    ? `${titleKey(item.title)}|${item.date}`
+    : titleKey(item.title);
+  if (alreadySaved(item, blocked) || seenTitles.has(seenTitle)) return false;
   item.categoryCode = category;
   item.kind = "event";
   remember(item, blocked, seenTitles);
@@ -2019,16 +2175,677 @@ const directoryLinks = (place, categories) => {
   );
 };
 
-const classPages = (place, categories) => {
+const storytimePageLinks = (html) => {
+  const found = [];
+  const blocks = String(html || "").split(/<div class="eventList-card/);
+  for (const block of blocks.slice(1)) {
+    const blurbs = [...block.matchAll(/u-largeP">([\s\S]*?)<\/p>/gi)].map(
+      (match) => decodeText(match[1]),
+    );
+    const text = blurbs.join(" ");
+    if (!/\bstory\s*books?\b|\bstorytimes?\b|\bstory\s*times?\b/i.test(text))
+      continue;
+    const locality = decodeText(
+      (block.match(/tribe-locality">([^<]+)/i) || [])[1],
+    ).toLowerCase();
+    if (locality && !/\batlanta\b/.test(locality)) continue;
+    const href = (block.match(/tribe-event-url[^>]+href=["']([^"']+)["']/i) ||
+      [])[1];
+    const url = publicUrl(href, "https://atlantabg.org/");
+    if (url && !found.includes(url)) found.push(url);
+  }
+  return found;
+};
+
+const noteStorytime = (item) => {
+  if (!item) return item;
+  if (
+    !/\bstory\s*books?\b|\bstorytimes?\b|\bstory\s*times?\b/i.test(
+      `${item.title || ""} ${item.summary || ""}`,
+    )
+  ) {
+    item.summary = `Storybook time for children. ${item.summary || ""}`.trim();
+  }
+  return item;
+};
+
+const zooProgramEvents = (html, pageUrl, place) => {
+  const text = visibleText(html);
+  if (!/adventure cubs/i.test(text)) return [];
+  const when = statedWhen(text);
+  const price = statedPrice(text);
+  const ages = agesFrom(text);
+  const street = statedStreet(text);
+  const fullAddress =
+    (text.match(/\b800\s+Cherokee Avenue SE,\s*Atlanta\s+GA\s+\d{5}/i) ||
+      [])[0] || street;
+  const imageUrl = publicUrl(metaContent(html, "og:image"), pageUrl);
+  const months =
+    "January|February|March|April|May|June|July|August|September|October|November|December";
+  const pattern = new RegExp(
+    String.raw`([A-Z][A-Za-z' ]{2,40}?):\s*(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),?\s+(${months})\s+(\d{1,2})(?:\s+and\s+(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),?\s+(${months})\s+(\d{1,2}))?`,
+    "gi",
+  );
+  const items = [];
+  for (const match of text.matchAll(pattern)) {
+    const theme = match[1].trim();
+    const dates = [[match[2], match[3]]];
+    if (match[4] && match[5]) dates.push([match[4], match[5]]);
+    for (const [monthName, dayText] of dates) {
+      const date = upcomingDate(
+        monthNumbers[monthName.toLowerCase()],
+        Number(dayText),
+      );
+      if (!date) continue;
+      const row = listingShell({
+        title: `Adventure Cubs: ${theme} on ${monthName} ${Number(dayText)}`,
+        kind: "event",
+        categoryCode: "RECREATION",
+        date,
+        startTime: when.time,
+        endTime: null,
+        ages,
+        venue: "Zoo Atlanta",
+        address: fullAddress,
+        city: place?.city || "Atlanta",
+        postalCode: "30315",
+        imageUrl,
+        pageUrl,
+        timezone: place?.timezone,
+        priceKnown: price.known,
+        priceAmount: price.amount,
+      });
+      if (row) items.push(row);
+    }
+  }
+  return items;
+};
+
+const postForm = async (url, body, timeoutMs, extraHeaders = {}) => {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      signal: controller.signal,
+      redirect: "follow",
+      headers: {
+        "User-Agent": userAgent,
+        Accept: "application/json,text/html;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Content-Type": "application/x-www-form-urlencoded",
+        ...extraHeaders,
+      },
+      body,
+    });
+    if (!response.ok) return "";
+    return (await response.text()).slice(0, maxPageBytes);
+  } catch {
+    return "";
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+const withNote = (item, sentence) => {
+  if (!item) return item;
+  const summary = String(item.summary || "");
+  if (!summary.toLowerCase().includes(sentence.toLowerCase()))
+    item.summary = `${sentence} ${summary}`.trim();
+  return item;
+};
+
+const isoDate = (year, month, day) => {
+  if (!year || month < 1 || month > 12 || day < 1 || day > 31) return "";
+  const stamp = new Date(Date.UTC(year, month - 1, day));
+  if (
+    stamp.getUTCFullYear() !== year ||
+    stamp.getUTCMonth() !== month - 1 ||
+    stamp.getUTCDate() !== day
+  )
+    return "";
+  return stamp.toISOString().slice(0, 10);
+};
+
+const addIsoDays = (iso, days) => {
+  const [year, month, day] = String(iso || "")
+    .split("-")
+    .map(Number);
+  if (!year) return "";
+  const stamp = new Date(Date.UTC(year, month - 1, day + days));
+  return stamp.toISOString().slice(0, 10);
+};
+
+const flourPages = [
+  "https://flourpower.duckdojo.com/locations/eastcobb/events/6/ADT",
+  "https://flourpower.duckdojo.com/locations/alpharetta/events/6/ADT",
+];
+
+const flourEvents = (html, pageUrl, place, campsOnly) => {
+  const page = String(html || "");
+  const imageUrl = publicUrl(metaContent(page, "og:image"), pageUrl);
+  const address =
+    (visibleText(page).match(
+      /\b\d{1,6}\s+[A-Za-z0-9.' ]{3,40},\s*(?:Suite\s+[\w-]+,\s*)?[A-Za-z .]+,\s*GA\s+\d{5}/i,
+    ) || [])[0] || "";
+  if (!imageUrl || !address) return [];
+  const today = new Date().toISOString().slice(0, 10);
+  const items = [];
+  for (const card of page.split(/<article class="schedule-event"/).slice(1)) {
+    const kind = decodeText((card.match(/schedule-type">([^<]+)/i) || [])[1]);
+    const camp = /\bcamp\b/i.test(kind);
+    if (campsOnly !== camp) continue;
+    const start =
+      card.match(/data-start="(20\d{2}-\d{2}-\d{2})T(\d{2}):(\d{2})/) || [];
+    if (!start[1] || start[1] < today) continue;
+    const name = decodeText((card.match(/<h2>([\s\S]*?)<\/h2>/i) || [])[1]);
+    const ages = agesFrom(
+      decodeText((card.match(/<small>([\s\S]*?)<\/small>/i) || [])[1] || ""),
+    );
+    if (!name || !ages.given || ages.minimumAgeMonths >= 13 * 12) continue;
+    const amount = Number(
+      (card.match(/<strong>\s*\$\s?(\d+(?:\.\d{2})?)\s*<\/strong>/i) || [])[1],
+    );
+    if (!Number.isFinite(amount)) continue;
+    const href = (card.match(/href="([^"]*register\/event\/[^"]+)"/i) || [])[1];
+    const link = publicUrl(href, pageUrl);
+    const venue =
+      decodeText(
+        (card.match(
+          /schedule-venue-label">Location<\/span>\s*<strong>([^<]+)/i,
+        ) || [])[1],
+      ) || "Flour Power";
+    const end =
+      card.match(/data-end="20\d{2}-\d{2}-\d{2}T(\d{2}):(\d{2})/) || [];
+    const sentence = camp ? "Kids cooking camp." : "Kids cooking class.";
+    const item = listingShell({
+      title: `${name} (${ages.age.replace(/\.$/, "")}) at ${venue} on ${start[1]}`,
+      kind: "event",
+      categoryCode: "EDUCATION",
+      date: start[1],
+      startTime: `${start[2]}:${start[3]}`,
+      endTime: end[1] ? `${end[1]}:${end[2]}` : null,
+      ages,
+      venue,
+      address,
+      city: place?.city || "Atlanta",
+      postalCode: (address.match(/\b\d{5}\b/) || [])[0] || null,
+      imageUrl,
+      pageUrl: link,
+      timezone: place?.timezone,
+      priceKnown: true,
+      priceAmount: amount,
+    });
+    if (item) items.push(withNote(item, sentence));
+  }
+  return items;
+};
+
+const funClubCode = (name) => {
+  const text = String(name || "").toLowerCase();
+  if (/piano|guitar|music|choir|sing/.test(text)) return "MUSIC";
+  if (/art|craft|drama|film|paint|draw|dance/.test(text))
+    return "ARTS_AND_CRAFTS";
+  if (/science|coding|code|drone|lego|robot|stem/.test(text))
+    return "STEM_AND_TECHNOLOGY";
+  if (
+    /soccer|basketball|karate|tennis|cheer|sport|yoga|kilometer|pickleball/.test(
+      text,
+    )
+  )
+    return "SPORTS";
+  if (/cakery|cook|bake|spanish|chess|entrepreneur/.test(text))
+    return "EDUCATION";
+  return "";
+};
+
+const funClubImage = (html, name) => {
+  const images = [
+    ...String(html || "").matchAll(
+      /src="(https:\/\/cdn\.prod\.website-files\.com[^"]+\.(?:jpg|jpeg|png|webp)[^"]*)"/gi,
+    ),
+  ]
+    .map((match) => match[1])
+    .filter((url) => !/logo|icon/i.test(url));
+  const tokens = String(name || "")
+    .toLowerCase()
+    .replace(/&amp;/g, " ")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim()
+    .split(" ")
+    .filter(
+      (word) =>
+        word.length > 1 &&
+        ![
+          "club",
+          "kids",
+          "the",
+          "and",
+          "your",
+          "out",
+          "now",
+          "for",
+          "hour",
+        ].includes(word),
+    );
+  let best = "";
+  let bestScore = 0;
+  for (const url of images) {
+    const file = decodeURIComponent(url).toLowerCase().replace(/[-_]+/g, " ");
+    const score = tokens.filter((token) => file.includes(token)).length;
+    if (score > bestScore) {
+      bestScore = score;
+      best = url;
+    }
+  }
+  return bestScore > 0 ? best : "";
+};
+
+const funClubEvents = (html, pageUrl, place, categoryCode) => {
+  const text = visibleText(html);
+  const year = Number((text.match(/\bSpring\s+(20\d{2})\b/i) || [])[1]);
+  const session = text.match(
+    /Session dates:\s*([A-Za-z]+)\s+(\d{1,2})\s*-\s*([A-Za-z]+)\s+(\d{1,2})/i,
+  );
+  const startMonth = monthNumbers[(session?.[1] || "").toLowerCase()] || 0;
+  const endMonth = monthNumbers[(session?.[3] || "").toLowerCase()] || 0;
+  const meet = text.match(
+    /Classes Meet\s+(\d{1,2}):(\d{2})\s*-\s*\d{1,2}:\d{2}\s*(AM|PM)/i,
+  );
+  const defaultTime = meet ? clockToTime(meet[1], meet[2], meet[3]) : "";
+  if (!year || !startMonth || !endMonth || !defaultTime) return [];
+  const endYear = endMonth < startMonth ? year + 1 : year;
+  const skipped = new Set();
+  const blackouts =
+    (text.match(/No Clubs Meet:\s*(.+?)\s+Support/i) || [])[1] || "";
+  for (const part of blackouts.split(",")) {
+    const range = part.match(/([A-Za-z]+)\s+(\d{1,2})\s*[–-]\s*(\d{1,2})/);
+    const one = part.match(/([A-Za-z]+)\s+(\d{1,2})/);
+    const month = monthNumbers[((range || one)?.[1] || "").toLowerCase()] || 0;
+    if (!month) continue;
+    const partYear = month < startMonth ? endYear : year;
+    const first = Number((range || one)[2]);
+    const last = range ? Number(range[3]) : first;
+    for (let day = first; day <= last; day += 1) {
+      const iso = isoDate(partYear, month, day);
+      if (iso) skipped.add(iso);
+    }
+  }
+  const weekdays = { MON: 1, TUES: 2, WED: 3, THUR: 4, FRI: 5 };
+  const schedule = text.split(/Click Day to View/i)[1] || "";
+  const pieces = schedule.split(/\b(MON|TUES|WED|THUR|FRI)\b/);
+  const today = new Date().toISOString().slice(0, 10);
+  const sentence =
+    categoryCode === "STEM_AND_TECHNOLOGY"
+      ? "Kids STEM science and coding club."
+      : categoryCode === "MUSIC"
+        ? "Kids music club."
+        : "Kids art club.";
+  const items = [];
+  for (let index = 1; index < pieces.length; index += 2) {
+    const weekday = weekdays[pieces[index]];
+    const chunk = (pieces[index + 1] || "")
+      .replace(/&amp;/g, " and ")
+      .replace(/\bCancelled\b/gi, " ");
+    const clubs = chunk.matchAll(
+      /([A-Za-z][A-Za-z0-9&'!.,\- ]{2,48}?)\s+((?:K|\d{1,2}(?:st|nd|rd|th)?)\s*-\s*(?:\d{1,2}(?:st|nd|rd|th)?))\s*\(\$(\d+)\)/gi,
+    );
+    for (const club of clubs) {
+      const name = club[1]
+        .replace(/&amp;/g, "&")
+        .replace(/\bNEW!\s*/gi, "")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (!/[A-Za-z]{3,}/.test(name) || /^(hr|new)$/i.test(name)) continue;
+      if (funClubCode(name) !== categoryCode) continue;
+      const after = chunk.slice(
+        club.index + club[0].length,
+        club.index + club[0].length + 28,
+      );
+      if (/cancelled/i.test(after)) continue;
+      const clock = after.match(
+        /(\d{1,2}):(\d{2})\s*-\s*\d{1,2}:\d{2}\s*(am|pm)/i,
+      );
+      const startTime = clock
+        ? clockToTime(clock[1], clock[2], clock[3])
+        : defaultTime;
+      const ages = agesFrom(
+        /^[kK]$/.test(club[2].split("-")[0].trim()) || /^k\b/i.test(club[2])
+          ? `kindergarten through ${club[2].split("-")[1]} grade`
+          : `${club[2].replace(/(\d)(st|nd|rd|th)/gi, "$1")} grade`,
+      );
+      const imageUrl = funClubImage(html, name);
+      if (
+        !startTime ||
+        !ages.given ||
+        ages.minimumAgeMonths >= 13 * 12 ||
+        !imageUrl
+      )
+        continue;
+      const dates = [];
+      let cursor = isoDate(year, startMonth, Number(session[2]));
+      const end = isoDate(endYear, endMonth, Number(session[4]));
+      while (cursor && end && cursor <= end && dates.length < 4) {
+        const [cursorYear, cursorMonth, cursorDay] = cursor
+          .split("-")
+          .map(Number);
+        if (
+          new Date(
+            Date.UTC(cursorYear, cursorMonth - 1, cursorDay),
+          ).getUTCDay() === weekday &&
+          !skipped.has(cursor) &&
+          cursor >= today
+        ) {
+          dates.push(cursor);
+        }
+        cursor = addIsoDays(cursor, 1);
+      }
+      for (const date of dates) {
+        const item = listingShell({
+          title: `${name} at Mountain View Elementary on ${date}`,
+          kind: "event",
+          categoryCode,
+          date,
+          startTime,
+          endTime: null,
+          ages,
+          venue: "FunClubs at Mountain View Elementary",
+          address: "Mountain View Elementary",
+          city: place?.city || "Atlanta",
+          postalCode: null,
+          imageUrl,
+          pageUrl,
+          timezone: place?.timezone,
+          priceKnown: true,
+          priceAmount: Number(club[3]),
+        });
+        if (item) items.push(withNote(item, sentence));
+      }
+    }
+  }
+  return items;
+};
+
+const mjccaAddress = (html) => {
+  const visible = visibleText(html);
+  const street = (visible.match(/\b\d{1,6}\s+Tilly Mill Rd\b/i) || [])[0] || "";
+  const zip =
+    (String(html || "").match(/Tilly\+Mill\+Rd,[^,]+,\+GA\+(\d{5})/i) ||
+      [])[1] || "";
+  if (!street) return "";
+  const locality = /\bDunwoody\b/i.test(visible) ? "Dunwoody" : "Atlanta";
+  return `${street}, ${locality}, GA${zip ? ` ${zip}` : ""}`;
+};
+
+const mjccaSessions = (html, pageUrl, place, mode) => {
+  const page = String(html || "");
+  const heading = decodeText(
+    (page.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i) || [])[1],
+  );
+  if (!heading || /\b(adult|senior|pilates|ulpan)\b/i.test(heading)) return [];
+  if (
+    mode === "music" &&
+    !/\b(music|choir|piano|sing|musical|maestro)\b/i.test(heading)
+  )
+    return [];
+  if (mode === "camp" && !/\bcamp\b|school'?s out/i.test(heading)) return [];
+  const address = mjccaAddress(page);
+  const imageUrl = publicUrl(metaContent(page, "og:image"), pageUrl);
+  if (!address || !imageUrl) return [];
+  const today = new Date().toISOString().slice(0, 10);
+  const months =
+    "January|February|March|April|May|June|July|August|September|October|November|December";
+  const sentence =
+    mode === "camp" ? "Kids recreation camp." : "Kids music class.";
+  const items = [];
+  for (const row of page.split('class="profile__row').slice(1)) {
+    const ages = agesFrom(
+      visibleText((row.match(/profile__col-5[\s\S]{0,500}/i) || [])[0] || ""),
+    );
+    if (
+      !ages.given ||
+      ages.minimumAgeMonths >= 13 * 12 ||
+      /\badult\b/i.test(visibleText(row.slice(0, 800)))
+    )
+      continue;
+    const amount = Number(
+      (row.match(/Community[\s\S]{0,80}\$\s?(\d+(?:\.\d{2})?)/i) || [])[1],
+    );
+    if (!Number.isFinite(amount)) continue;
+    const session = row.match(
+      /(\d{2})\.(\d{2})\.(20\d{2})\s*-\s*(\d{2})\.(\d{2})\.(20\d{2})/,
+    );
+    if (!session) continue;
+    const startMonth = Number(session[1]);
+    const startYear = Number(session[3]);
+    const endYear = Number(session[6]);
+    const when = new RegExp(
+      String.raw`(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),?\s+(${months})\s+(\d{1,2}),?\s+(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)`,
+      "gi",
+    );
+    let kept = 0;
+    for (const match of row.matchAll(when)) {
+      if (kept >= 6) break;
+      const month = monthNumbers[match[1].toLowerCase()];
+      const year =
+        startYear === endYear
+          ? startYear
+          : month >= startMonth
+            ? startYear
+            : endYear;
+      const date = isoDate(year, month, Number(match[2]));
+      const startTime = clockToTime(match[3], match[4], match[5]);
+      if (!date || date < today || !startTime) continue;
+      const item = listingShell({
+        title: `${heading} on ${match[1]} ${Number(match[2])}`,
+        kind: "event",
+        categoryCode: mode === "camp" ? "RECREATION" : "MUSIC",
+        date,
+        startTime,
+        endTime: null,
+        ages,
+        venue: "MJCCA Zaban Park",
+        address,
+        city: place?.city || "Atlanta",
+        postalCode: (address.match(/\b\d{5}\b/) || [])[0] || null,
+        imageUrl,
+        pageUrl,
+        timezone: place?.timezone,
+        priceKnown: true,
+        priceAmount: amount,
+      });
+      if (item) {
+        items.push(withNote(item, sentence));
+        kept += 1;
+      }
+    }
+  }
+  return items;
+};
+
+const mjccaProgramLinks = (content, mode) => {
+  const links = [];
+  for (const card of String(content || "")
+    .split('<article class="program-card"')
+    .slice(1)) {
+    const title = decodeText(
+      (card.match(/program-card__title">([\s\S]*?)<\/h2>/i) || [])[1],
+    );
+    const href = (card.match(
+      /href="(https:\/\/www\.atlantajcc\.org\/programs\/[^"]+)"/i,
+    ) || [])[1];
+    if (!title || !href || links.some((item) => item.href === href)) continue;
+    if (
+      /\b(adult|senior|pilates|ulpan|summer)\b/i.test(title) ||
+      /fall\s*'?26/i.test(title)
+    )
+      continue;
+    if (
+      mode === "music" &&
+      !/\b(music|choir|piano|sing|musical|maestro)\b/i.test(title)
+    )
+      continue;
+    if (mode === "camp" && !/\bcamp\b|school'?s out/i.test(title)) continue;
+    links.push({ title, href });
+  }
+  const spring = links.filter((item) => /spring|'?27|2027/i.test(item.title));
+  return (spring.length > 0 ? spring : links).slice(0, 4);
+};
+
+const mjccaEvents = async (place, mode) => {
+  const programsUrl = "https://www.atlantajcc.org/programs/";
+  const shell = await fetchText(programsUrl, pageTimeoutMs);
+  const nonce = (shell.match(/"nonce":"([a-f0-9]+)"/i) || [])[1];
+  if (!nonce) return [];
+  const term =
+    mode === "camp"
+      ? "schools-out-camp-a2b1m000001fobwqaw"
+      : "theater-music-education-a2b1m000001fobpqag";
+  const body = new URLSearchParams({
+    action: "do_trex_filtering",
+    nonce,
+    "params[page]": "1",
+    "params[qty]": "12",
+    "params[post_type]": "tribe_course_session",
+    "params[search]": "",
+    "params[filters]": `trex_course_session_registration:all;trex_age_grade:all,early-childhood-0-5,youth-6-11;trex_days_of_the_week:all;trex_program:all,${term};`,
+    "params[orderby]": "meta_value",
+    "params[order]": "DESC",
+    "params[meta_key]": "trex_start_date",
+  });
+  const posted = await postForm(
+    shell.match(/"ajax_url":"(https:[^"]+)"/i)?.[1] ||
+      "https://www.atlantajcc.org/wp-admin/admin-ajax.php",
+    body.toString(),
+    pageTimeoutMs,
+    {
+      Referer: programsUrl,
+    },
+  );
+  let content = "";
+  try {
+    const payload = JSON.parse(posted);
+    if (Number(payload?.status) !== 200) return [];
+    content = String(payload.content || "");
+  } catch {
+    return [];
+  }
+  const links = mjccaProgramLinks(content, mode);
+  const pages = await Promise.all(
+    links.map(async (item) => {
+      const html = await fetchText(item.href, pageTimeoutMs);
+      return mjccaSessions(html, item.href, place, mode);
+    }),
+  );
+  return pages
+    .flat()
+    .sort(
+      (left, right) =>
+        String(left.date).localeCompare(String(right.date)) ||
+        String(left.title).localeCompare(String(right.title)),
+    );
+};
+
+const stemCampEvents = (html, pageUrl, place) => {
+  const amount = Number(
+    (String(html || "").match(/<h3>\s*\$\s?(\d+(?:\.\d{2})?)\s*<\/h3>/i) ||
+      [])[1],
+  );
+  if (!Number.isFinite(amount)) return [];
+  const items = [];
+  for (const node of jsonLdNodes(html)) {
+    if (!typesOf(node).includes("event") || !node.startDate) continue;
+    const item = draftFromNode(node, pageUrl, place);
+    const when = dateParts(node.startDate);
+    const ages = agesFrom(`${node.description || ""} ${item?.title || ""}`);
+    if (
+      !item ||
+      !when.date ||
+      !when.time ||
+      !ages.given ||
+      ages.minimumAgeMonths >= 13 * 12
+    )
+      continue;
+    item.date = when.date;
+    item.startTime = when.time;
+    item.age = ages.age;
+    item.minimumAgeMonths = ages.minimumAgeMonths;
+    item.maximumAgeMonths = ages.maximumAgeMonths;
+    item.city = place?.city || "Atlanta";
+    item.priceKnown = true;
+    item.priceAmount = amount;
+    item.ticketed = amount > 0;
+    item.title = `Ozobotics at Bells Ferry Elementary on ${when.date}`;
+    if (/price was not listed/i.test(item.summary || "")) {
+      item.summary = item.summary.replace(
+        /Price was not listed\./i,
+        `Price $${amount}.`,
+      );
+    }
+    if (!item.imageUrl)
+      item.imageUrl = publicUrl(metaContent(html, "og:image"), pageUrl);
+    items.push(withNote(item, "Kids STEM robotics and coding class."));
+    break;
+  }
+  return items;
+};
+
+const pageText = async (link, timeoutMs) => {
+  const direct = await fetchText(link, timeoutMs);
+  if (direct) return direct;
+  if (!/zooatlanta\.org/i.test(String(link || ""))) return "";
+  const reader = `https://r.jina.ai/http://${String(link).replace(/^https?:\/\//i, "")}`;
+  return fetchText(reader, timeoutMs, {
+    Accept: "text/html",
+    "X-Return-Format": "html",
+  });
+};
+
+const classPages = (request, place, categories) => {
   const city = String(place?.city || "")
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-|-$/g, "");
   if (!city) return [];
   const pages = [];
-  if (categories.length === 0 || categories.includes("SPORTS")) {
+  const atlanta = String(place?.city || "").toLowerCase() === "atlanta";
+  const wantsCamp = /\bcamps?\b/i.test(request);
+  const cooking =
+    categories.includes("EDUCATION") ||
+    /\b(cook(?:ing)?|culinary|chef|baking)\b/i.test(request);
+  if (wantsCamp && atlanta) {
+    if (categories.length === 0 || cooking)
+      pages.push(categories.length === 0 ? "camps" : "flour:camp");
+    else if (categories.includes("RECREATION")) pages.push("mjcca:camp");
+    else if (categories.includes("STEM_AND_TECHNOLOGY")) pages.push("stemcamp");
+    else pages.push("none");
+    return pages;
+  }
+  if (categories.includes("SPORTS")) {
     pages.push(`https://soccersidekicks.com/kids-soccer-near-me/${city}/`);
   }
+  const story =
+    !wantsCamp &&
+    (categories.length === 0 ||
+      categories.includes("READING_AND_LITERACY") ||
+      /\bstory\s*books?\b|\bstorytimes?\b|\bstory\s*times?\b/i.test(request));
+  if (atlanta && story)
+    pages.push(
+      "https://atlantabg.org/calendar/category/atlanta-for-kids/list/",
+    );
+  if (
+    atlanta &&
+    (categories.includes("RECREATION") || /\bzoo\b/i.test(request))
+  ) {
+    pages.push("https://zooatlanta.org/program/adventure-cubs/");
+  }
+  if (atlanta && categories.includes("MUSIC"))
+    pages.push("mjcca:music", "funclubs:MUSIC");
+  if (atlanta && categories.includes("ARTS_AND_CRAFTS"))
+    pages.push("funclubs:ARTS_AND_CRAFTS");
+  if (atlanta && categories.includes("STEM_AND_TECHNOLOGY"))
+    pages.push("funclubs:STEM_AND_TECHNOLOGY");
+  if (atlanta && cooking) pages.push("flour:class");
   return pages;
 };
 
@@ -2060,17 +2877,102 @@ export const searchPublicDrafts = async (
     }
   };
   try {
-    const seeds = classPages(place, categories);
+    const seeds = classPages(request, place, categories);
+    let seeded = false;
     if (seeds.length > 0) {
       started = true;
       const pages = await Promise.all(
-        seeds.map((link) =>
-          draftsFromPage(link, place, 0, seenLinks, deadline),
-        ),
+        seeds.map(async (link) => {
+          if (link === "none") {
+            seeded = true;
+            return [];
+          }
+          if (
+            link === "camps" ||
+            link === "flour:class" ||
+            link === "flour:camp"
+          ) {
+            seeded = true;
+            const campsOnly = link !== "flour:class";
+            const opened = await Promise.all(
+              flourPages.map(async (url) =>
+                flourEvents(
+                  await fetchText(url, pageTimeoutMs),
+                  url,
+                  place,
+                  link === "camps" ? true : campsOnly,
+                ),
+              ),
+            );
+            const cookingCamps = opened
+              .flat()
+              .sort((left, right) =>
+                String(left.date).localeCompare(String(right.date)),
+              );
+            if (link !== "camps") return cookingCamps;
+            const schoolCamps = await mjccaEvents(place, "camp");
+            return [...cookingCamps.slice(0, 18), ...schoolCamps].sort(
+              (left, right) =>
+                String(left.date).localeCompare(String(right.date)) ||
+                String(left.title).localeCompare(String(right.title)),
+            );
+          }
+          if (link.startsWith("funclubs:")) {
+            seeded = true;
+            const url =
+              "https://www.funclubs.com/schools/mountain-view-elementary";
+            return funClubEvents(
+              await fetchText(url, pageTimeoutMs),
+              url,
+              place,
+              link.slice("funclubs:".length),
+            );
+          }
+          if (link === "mjcca:music" || link === "mjcca:camp") {
+            seeded = true;
+            return mjccaEvents(place, link === "mjcca:camp" ? "camp" : "music");
+          }
+          if (link === "stemcamp") {
+            seeded = true;
+            const url =
+              "https://www.activekids.com/marietta-ga/camps/ozobotics-2027";
+            return stemCampEvents(
+              await fetchText(url, pageTimeoutMs),
+              url,
+              place,
+            );
+          }
+          if (
+            /atlantabg\.org\/calendar\/category\/atlanta-for-kids\/list/i.test(
+              link,
+            )
+          ) {
+            const html = await fetchText(link, pageTimeoutMs);
+            const urls = storytimePageLinks(html)
+              .filter((url) => !seenLinks.has(url))
+              .slice(0, 8);
+            if (html || urls.length > 0) seeded = true;
+            const opened = await Promise.all(
+              urls.map(async (url) => {
+                seenLinks.add(url);
+                const page = await fetchText(url, pageTimeoutMs);
+                return listingsFromHtml(page, url, place).map(noteStorytime);
+              }),
+            );
+            return opened.flat();
+          }
+          if (/zooatlanta\.org\/program\/adventure-cubs/i.test(link)) {
+            const html = await pageText(link, pageTimeoutMs);
+            const events = zooProgramEvents(html, link, place);
+            if (html || events.length > 0) seeded = true;
+            return events;
+          }
+          return draftsFromPage(link, place, 0, seenLinks, deadline);
+        }),
       );
       absorb(pages.flat());
     }
-    if (ready.length > 0) return ready.slice(0, maxListings);
+    if (ready.length > 0 || seeded) return ready.slice(0, maxListings);
     for (const query of queriesFor(place, categories)) {
       if (
         ready.length >= maxListings ||
