@@ -1370,8 +1370,16 @@ const filledCard = (item) =>
     item.minimumAgeMonths !== undefined,
   );
 
-const draftsFromPage = async (link, place, depth, seen) => {
-  if (!link || seen.has(link) || seen.size >= maxPagesOpened) return [];
+const outOfTime = (deadline) => deadline > 0 && Date.now() >= deadline;
+
+const draftsFromPage = async (link, place, depth, seen, deadline = 0) => {
+  if (
+    !link ||
+    seen.has(link) ||
+    seen.size >= maxPagesOpened ||
+    outOfTime(deadline)
+  )
+    return [];
   seen.add(link);
   const html = await fetchText(link, pageTimeoutMs);
   if (!html) return [];
@@ -1381,11 +1389,17 @@ const draftsFromPage = async (link, place, depth, seen) => {
     if (depth === 0) {
       const more = classCardPages(html, link).filter((url) => !seen.has(url));
       const extras = [];
-      for (let index = 0; index < more.length; index += 6) {
+      for (
+        let index = 0;
+        index < more.length && !outOfTime(deadline);
+        index += 6
+      ) {
         const batch = await Promise.all(
           more
             .slice(index, index + 6)
-            .map((url) => draftsFromPage(url, place, depth + 1, seen)),
+            .map((url) =>
+              draftsFromPage(url, place, depth + 1, seen, deadline),
+            ),
         );
         extras.push(...batch.flat());
       }
@@ -1400,11 +1414,15 @@ const draftsFromPage = async (link, place, depth, seen) => {
             .filter((child) => !seen.has(child))
             .slice(0, 8)
         : [];
-    const opened = (
-      await Promise.all(
-        children.map((child) => draftsFromPage(child, place, depth + 1, seen)),
-      )
-    ).flat();
+    const opened = outOfTime(deadline)
+      ? []
+      : (
+          await Promise.all(
+            children.map((child) =>
+              draftsFromPage(child, place, depth + 1, seen, deadline),
+            ),
+          )
+        ).flat();
     if (opened.length > 0) return tagPlace(opened, place);
     return tagPlace(listingsFromEmbedded(html, link, place), place);
   }
@@ -1412,11 +1430,15 @@ const draftsFromPage = async (link, place, depth, seen) => {
   if (depth === 0 && listings.length > 0 && listings.length < maxListings) {
     const more = moreListingPages(html, link).filter((url) => !seen.has(url));
     if (more.length > 0) {
-      const extra = (
-        await Promise.all(
-          more.map((url) => draftsFromPage(url, place, depth + 1, seen)),
-        )
-      ).flat();
+      const extra = outOfTime(deadline)
+        ? []
+        : (
+            await Promise.all(
+              more.map((url) =>
+                draftsFromPage(url, place, depth + 1, seen, deadline),
+              ),
+            )
+          ).flat();
       if (extra.length > 0) listings = [...listings, ...extra];
     }
   }
@@ -1448,11 +1470,15 @@ const draftsFromPage = async (link, place, depth, seen) => {
       if (urls.length >= 20) break;
     }
     if (urls.length > 0) {
-      const opened = (
-        await Promise.all(
-          urls.map((child) => draftsFromPage(child, place, depth + 1, seen)),
-        )
-      ).flat();
+      const opened = outOfTime(deadline)
+        ? []
+        : (
+            await Promise.all(
+              urls.map((child) =>
+                draftsFromPage(child, place, depth + 1, seen, deadline),
+              ),
+            )
+          ).flat();
       const readyListings = listings.filter(
         (item) => item?.date && item.startTime && item.priceKnown === true,
       );
@@ -1971,7 +1997,11 @@ const directoryLinks = (place, categories) => {
   );
 };
 
-export const searchPublicDrafts = async (request, savedRows = []) => {
+export const searchPublicDrafts = async (
+  request,
+  savedRows = [],
+  deadline = 0,
+) => {
   const place = searchPlace(readPlace(request));
   if (!place?.city) return [];
   const blocked = blockIndex(savedRows);
@@ -1981,20 +2011,25 @@ export const searchPublicDrafts = async (request, savedRows = []) => {
   const categories = namedCategories(request);
   try {
     for (const query of queriesFor(place, categories)) {
-      if (ready.length >= maxListings || seenLinks.size >= maxPagesOpened)
+      if (
+        ready.length >= maxListings ||
+        seenLinks.size >= maxPagesOpened ||
+        outOfTime(deadline)
+      )
         break;
       const links = await duckLinks(query);
       for (
         let index = 0;
         index < links.length &&
         ready.length < maxListings &&
-        seenLinks.size < maxPagesOpened;
+        seenLinks.size < maxPagesOpened &&
+        !outOfTime(deadline);
         index += 4
       ) {
         const pages = await Promise.all(
           links
             .slice(index, index + 4)
-            .map((link) => draftsFromPage(link, place, 0, seenLinks)),
+            .map((link) => draftsFromPage(link, place, 0, seenLinks, deadline)),
         );
         const batch = [];
         for (const item of pages.flat()) {
@@ -2025,7 +2060,8 @@ export const searchPublicDrafts = async (request, savedRows = []) => {
       let index = 0;
       index < directoryLinks(place, categories).length &&
       ready.length < maxListings &&
-      seenLinks.size < maxPagesOpened;
+      seenLinks.size < maxPagesOpened &&
+      !outOfTime(deadline);
       index += 1
     ) {
       const pages = await draftsFromPage(
@@ -2033,6 +2069,7 @@ export const searchPublicDrafts = async (request, savedRows = []) => {
         place,
         0,
         seenLinks,
+        deadline,
       );
       const batch = [];
       for (const item of pages) {

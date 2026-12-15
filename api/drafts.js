@@ -573,10 +573,26 @@ draftsRouter.post("/", requireRank("moderator"), async (req, res) => {
   } catch (error) {
     console.error("Saved listing lookup error:", error);
   }
-  const found = await searchPublicDrafts(parsed.value, saved).catch((error) => {
+  const searchDeadline = Date.now() + 16000;
+  let found = [];
+  try {
+    found = await Promise.race([
+      searchPublicDrafts(parsed.value, saved, searchDeadline),
+      new Promise((resolve) => {
+        setTimeout(() => resolve(null), 28000);
+      }),
+    ]);
+  } catch (error) {
     console.error("Staff draft search error:", error);
-    return [];
-  });
+    return res
+      .status(500)
+      .json({ error: "The search failed. Nothing was saved." });
+  }
+  if (!Array.isArray(found)) {
+    return res
+      .status(504)
+      .json({ error: "The search took too long. Nothing was saved." });
+  }
   const seen = new Set();
   const addListing = (item) => {
     const title = String(item?.title || "")
