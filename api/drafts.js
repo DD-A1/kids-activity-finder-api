@@ -5,11 +5,14 @@ import { authenticateToken } from "../middleware/authenticateToken.js";
 import { requireRank } from "./providers.js";
 import { draftCatalogLimit, selectNewDrafts } from "./draftCatalog.js";
 import { searchPublicDrafts } from "./draftSearch.js";
+import { searchGeminiDrafts } from "./geminiDrafts.js";
 
 // Staff drafts reuse the activity and event insert columns.
 // Activities stay publication_status PENDING_REVIEW.
 // Events stay status PENDING_REVIEW.
 // Nothing here publishes a listing or writes user_roles.
+// When process.env.GEMINI_API_KEY is set, the same request asks Gemini.
+// When that variable is missing, the public-page search is unchanged.
 
 export const draftsRouter = express.Router();
 draftsRouter.use(authenticateToken);
@@ -573,11 +576,14 @@ draftsRouter.post("/", requireRank("moderator"), async (req, res) => {
     console.error("Saved listing lookup error:", error);
   }
   try {
-    const found = await searchPublicDrafts(parsed.value, saved);
+    const gemini = await searchGeminiDrafts(parsed.value, saved);
+    const found = Array.isArray(gemini)
+      ? gemini
+      : await searchPublicDrafts(parsed.value, saved);
     if (found.length > 0) {
       const titles = saved.map((row) => row.title);
       picked = selectNewDrafts(found, titles).create.filter(publishReady);
-      source = "web_search";
+      source = Array.isArray(gemini) ? "gemini" : "web_search";
     }
   } catch (error) {
     console.error("Staff draft search error:", error);
