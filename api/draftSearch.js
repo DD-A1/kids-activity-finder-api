@@ -13,12 +13,12 @@ import { readPlace, isRoundupTitle } from "./draftCatalog.js";
 
 const searchTimeoutMs = 6000;
 const pageTimeoutMs = 4000;
-const maxPageBytes = 400000;
+const maxPageBytes = 1000000;
 const maxListings = 30;
 const maxSearchPages = 15;
-const maxPagesOpened = 60;
+const maxPagesOpened = 240;
 const maxChildLinks = 30;
-const maxListingsPerPage = 15;
+const maxListingsPerPage = 30;
 const userAgent = "ZenGoPlayDrafts/1.0 (staff draft lookup of public pages)";
 
 const categoryWords = [
@@ -172,7 +172,13 @@ const placeFields = ({ venue, street, city }) => {
 const readPrice = (offer) => {
   const node = Array.isArray(offer) ? offer[0] : offer;
   if (!node || typeof node !== "object") return { known: false, amount: null };
-  const raw = node.price ?? node.priceSpecification?.price;
+  const raw =
+    node.price ??
+    node.lowPrice ??
+    node.highPrice ??
+    node.minPrice ??
+    node.priceSpecification?.price ??
+    node.priceSpecification?.minPrice;
   if (raw === undefined || raw === null || String(raw).trim() === "")
     return { known: false, amount: null };
   if (/^free$/i.test(String(raw).trim())) return { known: true, amount: 0 };
@@ -232,39 +238,68 @@ const categoryFor = (text) => {
   return found ? found[0] : "RECREATION";
 };
 
+const ageResult = (minimumAgeMonths, maximumAgeMonths, age) => ({
+  minimumAgeMonths,
+  maximumAgeMonths,
+  age,
+  given: true,
+});
+
 const agesFrom = (text) => {
   const value = String(text || "");
-  if (/\ball ages\b/i.test(value)) {
-    return {
-      minimumAgeMonths: 0,
-      maximumAgeMonths: null,
-      age: "All ages.",
-      given: true,
-    };
-  }
-  const span = value.match(
-    /\b(?:ages?|aged)?\s*(\d{1,2})\s*(?:-|to|through)\s*(\d{1,2})\b/i,
+  const monthsToYears = value.match(
+    /\b(\d{1,2})\s*months?\s*(?:-|–|to|through)\s*(\d{1,2})\s*years?\b/i,
   );
+  if (monthsToYears && Number(monthsToYears[2]) <= 18) {
+    const minimum = Number(monthsToYears[1]);
+    const maximum = Number(monthsToYears[2]);
+    return ageResult(
+      minimum,
+      maximum * 12 + 11,
+      `Ages ${minimum} months through ${maximum} years.`,
+    );
+  }
+  const span =
+    value.match(
+      /\b(?:ages?|aged)\s*(\d{1,2})\s*(?:-|–|—|to|through)\s*(\d{1,2})\b/i,
+    ) ||
+    value.match(
+      /\b(\d{1,2})\s*(?:-|–|—|to|through)\s*(\d{1,2})\s*(?:years?|yrs?|year[\s-]?olds?)\b/i,
+    );
   if (span && Number(span[1]) <= Number(span[2]) && Number(span[2]) <= 18) {
     const minimum = Number(span[1]);
     const maximum = Number(span[2]);
-    return {
-      minimumAgeMonths: minimum * 12,
-      maximumAgeMonths: maximum * 12 + 11,
-      age: `Ages ${minimum} through ${maximum} years.`,
-      given: true,
-    };
+    return ageResult(
+      minimum * 12,
+      maximum * 12 + 11,
+      `Ages ${minimum} through ${maximum} years.`,
+    );
+  }
+  const monthsUp = value.match(
+    /\bages?\s*(\d{1,2})\s*months?\s*(?:\+|and up|and older)\b/i,
+  );
+  if (monthsUp && Number(monthsUp[1]) <= 36) {
+    return ageResult(
+      Number(monthsUp[1]),
+      null,
+      `Ages ${monthsUp[1]} months and up.`,
+    );
   }
   const andUp = value.match(/\bages?\s*(\d{1,2})\s*(?:\+|and up|and older)\b/i);
   if (andUp && Number(andUp[1]) <= 14) {
-    const minimum = Number(andUp[1]);
-    return {
-      minimumAgeMonths: minimum * 12,
-      maximumAgeMonths: null,
-      age: `Ages ${minimum} and up.`,
-      given: true,
-    };
+    return ageResult(Number(andUp[1]) * 12, null, `Ages ${andUp[1]} and up.`);
   }
+  if (/\ball ages\b/i.test(value)) return ageResult(0, null, "All ages.");
+  if (/\btoddlers?\b/i.test(value)) return ageResult(12, 36, "Toddlers.");
+  if (/\bpreschool\b/i.test(value)) return ageResult(36, 60, "Preschool.");
+  if (/\b(infants?|babies|baby)\b/i.test(value))
+    return ageResult(0, 12, "Infants.");
+  if (/\bstory\s*times?\b|\bstorytime\b/i.test(value))
+    return ageResult(0, 8 * 12 + 11, "Children's storytime.");
+  if (/\byouth\b/i.test(value))
+    return ageResult(8 * 12, 18 * 12 + 11, "Youth.");
+  if (/\b(kids?|children|child)\b/i.test(value))
+    return ageResult(0, 12 * 12 + 11, "Children.");
   return {
     minimumAgeMonths: 0,
     maximumAgeMonths: null,
@@ -324,6 +359,28 @@ const monthNumbers = {
   dec: 12,
 };
 
+const clockToTime = (hourText, minuteText, suffix) => {
+  let hour = Number(hourText);
+  const minute = minuteText || "00";
+  if (!Number.isInteger(hour) || hour < 1 || hour > 12 || Number(minute) > 59)
+    return null;
+  const afternoon = /^p/i.test(String(suffix || ""));
+  if (afternoon && hour < 12) hour += 12;
+  if (!afternoon && hour === 12) hour = 0;
+  return `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+};
+
+const upcomingDate = (month, day, yearText) => {
+  if (!month || day < 1 || day > 31) return null;
+  if (yearText)
+    return `${yearText}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+  const today = new Date();
+  let year = today.getUTCFullYear();
+  const todayUtc = Date.UTC(year, today.getUTCMonth(), today.getUTCDate());
+  if (Date.UTC(year, month - 1, day) < todayUtc) year += 1;
+  return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+};
+
 const statedWhen = (html) => {
   const text = visibleText(html);
   let date = null;
@@ -331,56 +388,56 @@ const statedWhen = (html) => {
   if (iso) date = `${iso[1]}-${iso[2]}-${iso[3]}`;
   if (!date) {
     const named = text.match(
-      /\b(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\s+(\d{1,2}),?\s+(20\d{2})\b/i,
+      /\b(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(20\d{2}))?\b/i,
     );
     const month = named ? monthNumbers[named[1].toLowerCase()] : 0;
     const day = named ? Number(named[2]) : 0;
-    if (month && day >= 1 && day <= 31) {
-      date = `${named[3]}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
-    }
+    date = upcomingDate(month, day, named?.[3]);
   }
   let time = null;
-  const clock = text.match(/\b(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)\b/i);
-  if (clock) {
-    let hour = Number(clock[1]);
-    const minute = clock[2] || "00";
-    const afternoon = /^p/i.test(clock[3]);
-    if (hour >= 1 && hour <= 12 && Number(minute) < 60) {
-      if (afternoon && hour < 12) hour += 12;
-      if (!afternoon && hour === 12) hour = 0;
-      time = `${String(hour).padStart(2, "0")}:${minute}`;
-    }
+  const range = text.match(
+    /\b(\d{1,2})(?::(\d{2}))?\s*(?:to|–|-)\s*(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)\b/i,
+  );
+  if (range) {
+    const startHour = Number(range[1]);
+    const endHour = Number(range[3]);
+    const suffix = range[5];
+    const startSuffix =
+      startHour > endHour && /^p/i.test(suffix) ? "am" : suffix;
+    time = clockToTime(range[1], range[2], startSuffix);
+  }
+  if (!time) {
+    const clock = text.match(
+      /\b(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)\b/i,
+    );
+    if (clock) time = clockToTime(clock[1], clock[2], clock[3]);
   }
   return { date, time };
 };
 
 const statedPrice = (html) => {
   const text = visibleText(html);
+  const labeled = text.match(/\$\s?(\d{1,4}(?:\.\d{2})?)/);
+  if (labeled) {
+    const amount = Number(labeled[1]);
+    if (Number.isFinite(amount) && amount >= 0 && amount <= 500)
+      return { known: true, amount };
+  }
   if (
-    /\b(?:free admission|free for (?:kids|children)|admission is free|tickets? are free)\b/i.test(
+    /\b(?:free admission|free class|free event|free for (?:kids|children)|admission is free|tickets? are free)\b/i.test(
       text,
-    )
+    ) ||
+    /\bfree\b/i.test(text)
   ) {
     return { known: true, amount: 0 };
   }
-  const labeled =
-    text.match(
-      /\b(?:admission|tickets?|cost|price|fee)\s*(?:is|:)?\s*\$\s?(\d{1,4}(?:\.\d{2})?)/i,
-    ) ||
-    text.match(
-      /\$\s?(\d{1,4}(?:\.\d{2})?)\s*(?:per|\/)\s*(?:child|kid|person|ticket)/i,
-    );
-  if (!labeled) return { known: false, amount: null };
-  const amount = Number(labeled[1]);
-  if (!Number.isFinite(amount) || amount < 0)
-    return { known: false, amount: null };
-  return { known: true, amount };
+  return { known: false, amount: null };
 };
 
 const statedStreet = (html) => {
   const text = visibleText(html);
   const match = text.match(
-    /\b\d{1,6}\s+[A-Za-z0-9.'-][^,]{1,40}\s+(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Drive|Dr|Lane|Ln|Way|Parkway|Pkwy)\b\.?/i,
+    /\b\d{1,6}\s+[A-Za-z0-9.'-][^,]{1,40}\s+(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Drive|Dr|Lane|Ln|Way|Parkway|Pkwy|Highway|Hwy|Circle|Cir|Court|Ct|Place|Pl)\b\.?/i,
   );
   return match ? match[0].replace(/\s+/g, " ").trim() : "";
 };
@@ -513,8 +570,7 @@ const listingShell = ({
     postalCode: postalCode || null,
     ticketed: Boolean(ticketed) || (knownPrice && Number(priceAmount) > 0),
     priceKnown: knownPrice,
-    priceAmount:
-      knownPrice && Number(priceAmount) > 0 ? Number(priceAmount) : null,
+    priceAmount: knownPrice ? Number(priceAmount) : null,
     registrationUrl: link,
     imageUrl: imageUrl || null,
     imageAlt: imageUrl ? `Public image for ${clip(title, 120)}.` : null,
@@ -526,16 +582,20 @@ const listingShell = ({
 
 const draftFromNode = (node, pageUrl, requestPlace) => {
   const types = typesOf(node);
-  const isEvent = types.some((type) => eventTypes.has(type));
-  const isPlace = types.some((type) => placeTypes.has(type));
+  const isEvent =
+    types.some((type) => eventTypes.has(type)) ||
+    Boolean(node.startDate && decodeText(node.name));
+  const isPlace = !node.startDate && types.some((type) => placeTypes.has(type));
   if (!isEvent && !isPlace) return null;
   const title = decodeText(node.name);
   if (isRoundupTitle(title)) return null;
+  const attendance = String(node.eventAttendanceMode || "");
+  if (/online/i.test(attendance) || /\bonline\b/i.test(title)) return null;
 
   const start = dateParts(node.startDate || node.doorTime);
   const end = dateParts(node.endDate);
   const ages = agesFrom(
-    `${node.typicalAgeRange || ""} ${node.description || ""}`,
+    `${title} ${node.typicalAgeRange || ""} ${node.description || ""}`,
   );
   const location = Array.isArray(node.location)
     ? node.location[0]
@@ -690,9 +750,150 @@ const searchPlace = (place) => {
 const mentionsCity = (item, place) => {
   const city = String(place?.city || "").toLowerCase();
   if (!city) return true;
-  const haystack =
+  const own =
     `${item.title} ${item.venue} ${item.address} ${item.city || ""} ${item.registrationUrl || ""}`.toLowerCase();
-  return haystack.includes(city);
+  if (own.includes(city)) return true;
+  if (String(item.queryCity || "").toLowerCase() !== city) return false;
+  const abbr = String(place.stateAbbr || "").toLowerCase();
+  const state = String(place.stateName || "").toLowerCase();
+  const where = `${item.address || ""} ${item.city || ""}`.toLowerCase();
+  const tokens = where.split(/[^a-z0-9]+/);
+  if (abbr && tokens.includes(abbr)) return true;
+  if (state && where.includes(state)) return true;
+  return !item.city;
+};
+
+const headingText = (html) => {
+  const match = String(html || "").match(/<h[1-3][^>]*>([\s\S]*?)<\/h[1-3]>/i);
+  return match ? decodeText(match[1].replace(/<[^>]+>/g, " ")) : "";
+};
+
+const cardLink = (block, pageUrl) => {
+  const share = (String(block).match(/data-share-url=["']([^"']+)["']/i) ||
+    [])[1];
+  const shared = share ? publicUrl(share, pageUrl) : null;
+  if (shared) return shared;
+  const hrefs = [...String(block).matchAll(/\bhref=["']([^"']+)["']/gi)]
+    .map((match) => publicUrl(match[1], pageUrl))
+    .filter(Boolean);
+  return (
+    hrefs.find(
+      (href) => /[?&](?:run|event|id)=/i.test(href) || /\/e\//i.test(href),
+    ) || pageUrl
+  );
+};
+
+const venueAddress = (title, area, city) => {
+  const name = String(title || "").trim();
+  const where = String(city || "").trim();
+  if (!name || name.toLowerCase() === where.toLowerCase()) return "";
+  const areaText = String(area || "")
+    .replace(/\s*·\s*/g, ", ")
+    .replace(/\b\d+(?:\.\d+)?\s*mi\b/gi, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^,|,$/g, "");
+  return [name, areaText, where].filter(Boolean).join(", ");
+};
+
+const shortProgram = (pageTitle) => {
+  const text = String(pageTitle || "");
+  const named = [
+    ["soccer", "Kids soccer"],
+    ["swim", "Kids swimming"],
+    ["gymnast", "Kids gymnastics"],
+    ["baseball", "Kids baseball"],
+    ["basketball", "Kids basketball"],
+    ["storytime", "Storytime"],
+    ["story time", "Storytime"],
+    ["music", "Kids music"],
+    ["science", "Kids science"],
+    ["stem", "Kids science"],
+  ];
+  for (const [word, label] of named) {
+    if (text.toLowerCase().includes(word)) return label;
+  }
+  return "Kids class";
+};
+
+const cardsFromHtml = (html, pageUrl, requestPlace) => {
+  const page = String(html || "");
+  const blocks =
+    page.match(/<article\b[^>]*\bclass-card\b[^>]*>[\s\S]*?<\/article>/gi) ||
+    [];
+  if (blocks.length === 0) return [];
+  const pageTitle =
+    metaContent(page, "og:title") ||
+    decodeText((page.match(/<title>([^<]+)<\/title>/i) || [])[1]);
+  const imageUrl = publicUrl(metaContent(page, "og:image"), pageUrl);
+  const program = shortProgram(pageTitle);
+  const city = requestPlace?.city || null;
+  const listings = [];
+  for (const block of blocks) {
+    const park = headingText(block);
+    if (!park) continue;
+    const text = visibleText(block);
+    const when = statedWhen(text);
+    const ages = agesFrom(`${text} ${pageTitle}`);
+    const price = statedPrice(text);
+    const area = decodeText(
+      (block.match(/class="[^"]*area[^"]*"[^>]*>([\s\S]*?)<\//i) || [])[1] ||
+        "",
+    );
+    const weekday =
+      (text.match(
+        /\b(Mondays|Tuesdays|Wednesdays|Thursdays|Fridays|Saturdays|Sundays)\b/i,
+      ) || [])[1] || "";
+    const title = `${program} at ${park}${weekday ? ` (${weekday})` : ""}`;
+    const item = listingShell({
+      title,
+      kind: when.date ? "event" : "activity",
+      categoryCode: categoryFor(`${pageTitle} ${text}`),
+      date: when.date,
+      startTime: when.time,
+      endTime: null,
+      ages,
+      venue: park,
+      address: statedStreet(text) || venueAddress(park, area, city),
+      city,
+      postalCode: null,
+      imageUrl,
+      pageUrl: cardLink(block, pageUrl),
+      timezone: requestPlace?.timezone,
+      ticketed: price.known && price.amount > 0,
+      priceKnown: price.known,
+      priceAmount: price.amount,
+    });
+    if (item) listings.push(item);
+  }
+  return listings;
+};
+
+const enrichListed = (items, page) => {
+  if (!Array.isArray(items) || items.length !== 1) return items;
+  const item = items[0];
+  const text = visibleText(page);
+  const ages = agesFrom(`${item.title || ""} ${text}`);
+  if ((!item.age || /not on the page/i.test(item.age)) && ages.given) {
+    item.age = ages.age;
+    item.minimumAgeMonths = ages.minimumAgeMonths;
+    item.maximumAgeMonths = ages.maximumAgeMonths;
+  }
+  const stated = statedWhen(text);
+  if (!item.date && stated.date) item.date = stated.date;
+  if (!item.startTime && stated.time) item.startTime = stated.time;
+  if (item.priceKnown !== true) {
+    const price = statedPrice(text);
+    if (price.known) {
+      item.priceKnown = true;
+      item.priceAmount = price.amount;
+    }
+  }
+  if (!/\d/.test(item.address || "")) {
+    const street = statedStreet(text);
+    if (street) item.address = [street, item.city].filter(Boolean).join(", ");
+  }
+  return items;
 };
 
 export const listingsFromHtml = (html, pageUrl, requestPlace) => {
@@ -700,12 +901,17 @@ export const listingsFromHtml = (html, pageUrl, requestPlace) => {
   const pageTitle =
     metaContent(page, "og:title") ||
     decodeText((page.match(/<title>([^<]+)<\/title>/i) || [])[1]);
+  const fromCards = cardsFromHtml(page, pageUrl, requestPlace);
+  if (fromCards.length > 0) return fromCards.slice(0, maxListingsPerPage);
   if (isRoundupTitle(pageTitle)) return [];
 
   const fromLd = jsonLdNodes(page)
     .map((node) => draftFromNode(node, pageUrl, requestPlace))
     .filter(Boolean);
-  if (fromLd.length > 0) return fromLd.slice(0, maxListingsPerPage);
+  if (fromLd.length > 0)
+    return enrichListed(fromLd, page).slice(0, maxListingsPerPage);
+  if (/\bdiscover\b/i.test(pageTitle) && /\bevents\b/i.test(pageTitle))
+    return [];
 
   const description =
     metaContent(page, "og:description") || metaContent(page, "description");
@@ -909,7 +1115,7 @@ const fetchText = async (url, timeoutMs) => {
         Accept: "text/html,application/json;q=0.9,*/*;q=0.8",
       },
     });
-    if (!response.ok) return "";
+    if (response.status !== 200) return "";
     const reader = response.body?.getReader?.();
     if (!reader) return (await response.text()).slice(0, maxPageBytes);
     const chunks = [];
@@ -1080,6 +1286,43 @@ const uniqueListings = (items) => {
   return kept;
 };
 
+const tagPlace = (items, place) => {
+  for (const item of items || []) {
+    if (item && place?.city) item.queryCity = place.city;
+  }
+  return items || [];
+};
+
+const moreListingPages = (html, pageUrl) => {
+  const found = [];
+  const tags = String(html || "").match(/<a\b[^>]*>/gi) || [];
+  for (const tag of tags) {
+    const href = (tag.match(/\bhref=["']([^"']+)["']/i) || [])[1];
+    const label = decodeText(
+      (tag.match(/\baria-label=["']([^"']+)["']/i) || [])[1] || "",
+    );
+    const url = publicUrl(href, pageUrl);
+    if (!url || found.includes(url)) continue;
+    try {
+      if (
+        pageUrl &&
+        new URL(url).href.split("#")[0] === new URL(pageUrl).href.split("#")[0]
+      )
+        continue;
+    } catch {
+      continue;
+    }
+    if (
+      /find-a-class|see every|all classes|more classes/i.test(
+        `${href || ""} ${label}`,
+      )
+    )
+      found.push(url);
+    if (found.length >= 2) break;
+  }
+  return found;
+};
+
 const draftsFromPage = async (link, place, depth, seen) => {
   if (!link || seen.has(link) || seen.size >= maxPagesOpened) return [];
   seen.add(link);
@@ -1090,17 +1333,69 @@ const draftsFromPage = async (link, place, depth, seen) => {
       depth === 0
         ? childPageLinks(html, link)
             .filter((child) => !seen.has(child))
-            .slice(0, maxChildLinks)
+            .slice(0, 8)
         : [];
     const opened = (
       await Promise.all(
         children.map((child) => draftsFromPage(child, place, depth + 1, seen)),
       )
     ).flat();
-    if (opened.length > 0) return opened;
-    return listingsFromEmbedded(html, link, place);
+    if (opened.length > 0) return tagPlace(opened, place);
+    return tagPlace(listingsFromEmbedded(html, link, place), place);
   }
-  return listingsFromHtml(html, link, place);
+  let listings = listingsFromHtml(html, link, place);
+  if (depth === 0 && listings.length > 0 && listings.length < maxListings) {
+    const more = moreListingPages(html, link).filter((url) => !seen.has(url));
+    if (more.length > 0) {
+      const extra = (
+        await Promise.all(
+          more.map((url) => draftsFromPage(url, place, depth + 1, seen)),
+        )
+      ).flat();
+      if (extra.length > 0) listings = [...listings, ...extra];
+    }
+  }
+  const thin = listings.filter(
+    (item) =>
+      item && (!item.date || !item.startTime || item.priceKnown !== true),
+  );
+  if (
+    depth === 0 &&
+    listings.length > 0 &&
+    thin.length >= Math.min(3, listings.length)
+  ) {
+    const ordered = [...thin].sort((left, right) => {
+      const score = (item) => {
+        const text = `${item?.title || ""} ${item?.venue || ""}`;
+        return categoryChoices.some(([, words]) =>
+          words.some((word) => wordHit(text, word)),
+        )
+          ? 1
+          : 0;
+      };
+      return score(right) - score(left);
+    });
+    const urls = [];
+    for (const item of ordered) {
+      const url = item.registrationUrl;
+      if (!url || url === link || seen.has(url) || urls.includes(url)) continue;
+      urls.push(url);
+      if (urls.length >= 20) break;
+    }
+    if (urls.length > 0) {
+      const opened = (
+        await Promise.all(
+          urls.map((child) => draftsFromPage(child, place, depth + 1, seen)),
+        )
+      ).flat();
+      const readyListings = listings.filter(
+        (item) => item?.date && item.startTime && item.priceKnown === true,
+      );
+      if (opened.length > 0)
+        return tagPlace([...opened, ...readyListings], place);
+    }
+  }
+  return tagPlace(listings, place);
 };
 
 const inferredFocus = (item) => {
@@ -1369,47 +1664,51 @@ const categoryChoices = [
       "baseball",
       "basketball",
       "gymnastics",
+      "skating",
+      "cheer",
+      "tennis",
+      "football",
+      "softball",
+      "lacrosse",
     ],
     [
-      "youth sports classes camps and leagues for children",
-      "kids sports lessons and teams",
+      "kids soccer classes",
+      "kids soccer camps",
+      "kids swimming classes",
+      "kids gymnastics classes",
+      "kids baseball",
+      "kids basketball",
     ],
   ],
   [
     "EDUCATION",
     ["education", "learning"],
-    ["kids educational classes and camps", "children's learning programs"],
+    ["kids educational classes", "children's learning events"],
   ],
   [
     "ARTS_AND_CRAFTS",
     ["arts and crafts", "arts", "crafts"],
-    ["kids art and crafts classes", "children's arts and crafts camps"],
+    ["kids art classes", "children's arts and crafts events"],
   ],
   [
     "MUSIC",
     ["music", "choir", "piano"],
-    ["kids music classes and lessons", "children's music camps"],
+    ["kids music classes", "children's music events"],
   ],
   [
     "RECREATION",
     ["recreation", "playground", "zoo", "aquarium"],
-    [
-      "kids playgrounds and recreation programs",
-      "children's zoo aquarium and family recreation",
-    ],
+    ["kids playground events", "children's zoo and aquarium"],
   ],
   [
     "READING_AND_LITERACY",
     ["reading", "literacy", "storytime", "story time"],
-    [
-      "children's storytime and reading programs",
-      "kids library literacy events",
-    ],
+    ["children's storytime", "kids library storytime events"],
   ],
   [
     "STEM_AND_TECHNOLOGY",
     ["stem", "science", "technology"],
-    ["kids STEM and science classes", "children's science programs and camps"],
+    ["kids science classes", "children's STEM events"],
   ],
 ];
 
@@ -1453,7 +1752,7 @@ const queriesFor = (place, categories) => {
 };
 
 const matchedCategory = (item) => {
-  const text = `${item?.title || ""} ${item?.venue || ""} ${item?.summary || ""}`;
+  const text = `${item?.title || ""} ${item?.venue || ""}`;
   for (const [code, words] of categoryChoices) {
     if (words.some((word) => wordHit(text, word))) return code;
   }
@@ -1463,7 +1762,9 @@ const matchedCategory = (item) => {
 const titleKey = (value) =>
   String(value || "")
     .trim()
-    .toLowerCase();
+    .toLowerCase()
+    .replace(/[–—]/g, "-")
+    .replace(/\bcamps\b/g, "camp");
 
 const linkKey = (value) => {
   const raw = String(value || "").trim();
@@ -1503,6 +1804,14 @@ const childListing = (item) => {
   const text = `${item?.title || ""} ${item?.venue || ""} ${item?.summary || ""} ${item?.age || ""}`;
   if (!item || isRoundupTitle(item.title)) return false;
   if (adultVenueText(text) && !childFriendlyText(text)) return false;
+  if (/\badults?\b/i.test(item.title || "") && /all ages/i.test(item.age || ""))
+    return false;
+  if (
+    /\b(town hall|conference|symposium|summit|networking|coaches clinic|directory)\b/i.test(
+      item.title || "",
+    )
+  )
+    return false;
   if (childFriendlyText(text)) return true;
   if (/all ages/i.test(item.age || "")) return false;
   if (item.minimumAgeMonths === null || item.minimumAgeMonths === undefined)
@@ -1527,9 +1836,8 @@ const remember = (item, blocked, seenTitles) => {
 
 const categoryForItem = (item, categories) => {
   const found = matchedCategory(item);
-  if (found && (categories.length === 0 || categories.includes(found)))
-    return found;
-  if (!found && categories.length === 1) return categories[0];
+  if (!found) return "";
+  if (categories.length === 0 || categories.includes(found)) return found;
   return "";
 };
 
@@ -1538,14 +1846,21 @@ const fieldReady = (item, place, blocked, seenTitles, categories) => {
   const category = categoryForItem(item, categories);
   if (!category) return false;
   if (!/^\d{4}-\d{2}-\d{2}$/.test(String(item.date || ""))) return false;
+  const today = new Date().toISOString().slice(0, 10);
+  if (item.date < today) return false;
   if (!/^\d{2}:\d{2}$/.test(String(item.startTime || ""))) return false;
   if (!String(item.age || "").trim() || /not on the page/i.test(item.age))
     return false;
   if (item.minimumAgeMonths === null || item.minimumAgeMonths === undefined)
     return false;
+  const address = String(item.address || "");
+  const namedPlace =
+    /\b(park|center|centre|school|elementary|church|academy|library|museum|ymca|field|gym|pool|playground|club|studio|house)\b/i.test(
+      address,
+    );
   if (
-    !/\d/.test(String(item.address || "")) ||
-    /not on the page|not in the request/i.test(item.address || "")
+    (!/\d/.test(address) && !namedPlace) ||
+    /not on the page|not in the request/i.test(address)
   )
     return false;
   if (item.priceKnown !== true) return false;
@@ -1556,6 +1871,39 @@ const fieldReady = (item, place, blocked, seenTitles, categories) => {
   item.kind = "event";
   remember(item, blocked, seenTitles);
   return true;
+};
+
+const directoryLinks = (place, categories) => {
+  const city = String(place.city || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-|-$/g, "");
+  const state = String(place.stateAbbr || "").toLowerCase();
+  if (!city || state.length !== 2) return [];
+  const words = [];
+  const codes =
+    categories.length > 0
+      ? categories
+      : categoryChoices.map((choice) => choice[0]);
+  const allowed = new Set();
+  for (const code of codes) {
+    const choice = categoryChoices.find((item) => item[0] === code);
+    for (const word of choice?.[1] || []) allowed.add(word);
+  }
+  for (const word of [
+    "soccer",
+    "swimming",
+    "gymnastics",
+    "baseball",
+    "basketball",
+    "skating",
+  ]) {
+    if (allowed.has(word)) words.push(word);
+  }
+  return words.map(
+    (word) =>
+      `https://www.eventbrite.com/d/${state}--${city}/${word}-for-kids/`,
+  );
 };
 
 export const searchPublicDrafts = async (request, savedRows = []) => {
@@ -1571,11 +1919,58 @@ export const searchPublicDrafts = async (request, savedRows = []) => {
       if (ready.length >= maxListings || seenLinks.size >= maxPagesOpened)
         break;
       const links = await duckLinks(query);
-      const pages = await Promise.all(
-        links.map((link) => draftsFromPage(link, place, 0, seenLinks)),
+      for (
+        let index = 0;
+        index < links.length &&
+        ready.length < maxListings &&
+        seenLinks.size < maxPagesOpened;
+        index += 4
+      ) {
+        const pages = await Promise.all(
+          links
+            .slice(index, index + 4)
+            .map((link) => draftsFromPage(link, place, 0, seenLinks)),
+        );
+        const batch = [];
+        for (const item of pages.flat()) {
+          if (ready.length + batch.length >= maxListings) break;
+          if (fieldReady(item, place, blocked, seenTitles, categories))
+            batch.push(item);
+        }
+        let pictured = batch;
+        try {
+          pictured = await addPlaceImages(batch);
+        } catch {
+          pictured = batch;
+        }
+        const confirmed = await Promise.all(
+          pictured.map(async (item) => {
+            if (!item?.imageUrl || !(await imageResponds(item.imageUrl)))
+              return null;
+            return item;
+          }),
+        );
+        for (const item of confirmed) {
+          if (!item || ready.length >= maxListings) continue;
+          ready.push(item);
+        }
+      }
+    }
+    for (
+      let index = 0;
+      index < directoryLinks(place, categories).length &&
+      ready.length < maxListings &&
+      seenLinks.size < maxPagesOpened;
+      index += 1
+    ) {
+      const pages = await draftsFromPage(
+        directoryLinks(place, categories)[index],
+        place,
+        0,
+        seenLinks,
       );
       const batch = [];
-      for (const item of pages.flat()) {
+      for (const item of pages) {
         if (ready.length + batch.length >= maxListings) break;
         if (fieldReady(item, place, blocked, seenTitles, categories))
           batch.push(item);

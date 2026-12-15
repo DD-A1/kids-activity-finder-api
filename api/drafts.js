@@ -277,12 +277,16 @@ const publishReady = (item) => {
   return Boolean(
     categories.has(item?.categoryCode) &&
     /^\d{4}-\d{2}-\d{2}$/.test(String(item?.date || "")) &&
+    item.date >= new Date().toISOString().slice(0, 10) &&
     /^\d{2}:\d{2}$/.test(String(item?.startTime || "")) &&
     String(item?.age || "").trim() &&
     !/not on the page/i.test(item.age) &&
     item.minimumAgeMonths !== null &&
     item.minimumAgeMonths !== undefined &&
-    /\d/.test(address) &&
+    (/\d/.test(address) ||
+      /\b(park|center|centre|school|elementary|church|academy|library|museum|ymca|field|gym|pool|playground|club|studio|house)\b/i.test(
+        address,
+      )) &&
     item.priceKnown === true &&
     /^https?:\/\//i.test(item.registrationUrl || "") &&
     /^https?:\/\//i.test(item.imageUrl || ""),
