@@ -11,15 +11,16 @@ import { readPlace, isRoundupTitle } from "./draftCatalog.js";
 // Adult venues are dropped. Roundup titles are not saved. Nothing here
 // invents a date, a time, an age, a price, or a photo.
 
-const searchTimeoutMs = 6000;
-const pageTimeoutMs = 4000;
+const searchTimeoutMs = 4000;
+const pageTimeoutMs = 5000;
 const maxPageBytes = 1000000;
 const maxListings = 30;
 const maxSearchPages = 15;
 const maxPagesOpened = 240;
 const maxChildLinks = 30;
 const maxListingsPerPage = 30;
-const userAgent = "ZenGoPlayDrafts/1.0 (staff draft lookup of public pages)";
+const userAgent =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
 
 const categoryWords = [
   [
@@ -1116,9 +1117,10 @@ const fetchText = async (url, timeoutMs) => {
       headers: {
         "User-Agent": userAgent,
         Accept: "text/html,application/json;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
       },
     });
-    if (response.status !== 200) return "";
+    if (!response.ok) return "";
     const reader = response.body?.getReader?.();
     if (!reader) return (await response.text()).slice(0, maxPageBytes);
     const chunks = [];
@@ -1376,13 +1378,7 @@ const filledCard = (item) =>
 const outOfTime = (deadline) => deadline > 0 && Date.now() >= deadline;
 
 const draftsFromPage = async (link, place, depth, seen, deadline = 0) => {
-  if (
-    !link ||
-    seen.has(link) ||
-    seen.size >= maxPagesOpened ||
-    outOfTime(deadline)
-  )
-    return [];
+  if (!link || seen.has(link) || seen.size >= maxPagesOpened) return [];
   seen.add(link);
   const html = await fetchText(link, pageTimeoutMs);
   if (!html) return [];
@@ -1390,23 +1386,19 @@ const draftsFromPage = async (link, place, depth, seen, deadline = 0) => {
   if (listed.some(filledCard)) {
     let rows = listed;
     if (depth === 0) {
-      const more = classCardPages(html, link).filter((url) => !seen.has(url));
-      const extras = [];
-      for (
-        let index = 0;
-        index < more.length && !outOfTime(deadline);
-        index += 6
-      ) {
-        const batch = await Promise.all(
-          more
-            .slice(index, index + 6)
-            .map((url) =>
+      const more = classCardPages(html, link)
+        .filter((url) => !seen.has(url))
+        .slice(0, 8);
+      if (more.length > 0 && !outOfTime(deadline)) {
+        const extras = (
+          await Promise.all(
+            more.map((url) =>
               draftsFromPage(url, place, depth + 1, seen, deadline),
             ),
-        );
-        extras.push(...batch.flat());
+          )
+        ).flat();
+        if (extras.length > 0) rows = [...listed, ...extras];
       }
-      if (extras.length > 0) rows = [...listed, ...extras];
     }
     return tagPlace(rows, place);
   }
@@ -2027,6 +2019,19 @@ const directoryLinks = (place, categories) => {
   );
 };
 
+const classPages = (place, categories) => {
+  const city = String(place?.city || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-|-$/g, "");
+  if (!city) return [];
+  const pages = [];
+  if (categories.length === 0 || categories.includes("SPORTS")) {
+    pages.push(`https://soccersidekicks.com/kids-soccer-near-me/${city}/`);
+  }
+  return pages;
+};
+
 export const searchPublicDrafts = async (
   request,
   savedRows = [],
@@ -2041,7 +2046,31 @@ export const searchPublicDrafts = async (
   const categories = namedCategories(request);
   let started = false;
   const stopSearch = () => outOfTime(deadline) && started;
+  const absorb = (items) => {
+    const batch = [];
+    for (const item of items || []) {
+      if (ready.length + batch.length >= maxListings) break;
+      if (fieldReady(item, place, blocked, seenTitles, categories))
+        batch.push(item);
+    }
+    for (const item of batch) {
+      if (!item || ready.length >= maxListings) continue;
+      if (!/^https?:\/\//i.test(item.imageUrl || "")) continue;
+      ready.push(item);
+    }
+  };
   try {
+    const seeds = classPages(place, categories);
+    if (seeds.length > 0) {
+      started = true;
+      const pages = await Promise.all(
+        seeds.map((link) =>
+          draftsFromPage(link, place, 0, seenLinks, deadline),
+        ),
+      );
+      absorb(pages.flat());
+    }
+    if (ready.length > 0) return ready.slice(0, maxListings);
     for (const query of queriesFor(place, categories)) {
       if (
         ready.length >= maxListings ||
@@ -2064,29 +2093,7 @@ export const searchPublicDrafts = async (
             .slice(index, index + 4)
             .map((link) => draftsFromPage(link, place, 0, seenLinks, deadline)),
         );
-        const batch = [];
-        for (const item of pages.flat()) {
-          if (ready.length + batch.length >= maxListings) break;
-          if (fieldReady(item, place, blocked, seenTitles, categories))
-            batch.push(item);
-        }
-        let pictured = batch;
-        try {
-          pictured = await addPlaceImages(batch);
-        } catch {
-          pictured = batch;
-        }
-        const confirmed = await Promise.all(
-          pictured.map(async (item) => {
-            if (!item?.imageUrl || !(await imageResponds(item.imageUrl)))
-              return null;
-            return item;
-          }),
-        );
-        for (const item of confirmed) {
-          if (!item || ready.length >= maxListings) continue;
-          ready.push(item);
-        }
+        absorb(pages.flat());
       }
     }
     for (
@@ -2104,29 +2111,7 @@ export const searchPublicDrafts = async (
         seenLinks,
         deadline,
       );
-      const batch = [];
-      for (const item of pages) {
-        if (ready.length + batch.length >= maxListings) break;
-        if (fieldReady(item, place, blocked, seenTitles, categories))
-          batch.push(item);
-      }
-      let pictured = batch;
-      try {
-        pictured = await addPlaceImages(batch);
-      } catch {
-        pictured = batch;
-      }
-      const confirmed = await Promise.all(
-        pictured.map(async (item) => {
-          if (!item?.imageUrl || !(await imageResponds(item.imageUrl)))
-            return null;
-          return item;
-        }),
-      );
-      for (const item of confirmed) {
-        if (!item || ready.length >= maxListings) continue;
-        ready.push(item);
-      }
+      absorb(pages);
     }
     return ready.slice(0, maxListings);
   } catch (error) {

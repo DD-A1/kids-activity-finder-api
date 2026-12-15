@@ -10,7 +10,9 @@ import { searchPublicDrafts } from "./draftSearch.js";
 // Activities stay publication_status PENDING_REVIEW.
 // Events stay status PENDING_REVIEW.
 // Nothing here publishes a listing or writes user_roles.
-// The staff search uses the public-page lookup only. Gemini is not called.
+// The staff search uses the public-page lookup only.
+// Gemini stays optional: this route does not call it, so a Gemini
+// key, error, or empty reply cannot block or empty the save.
 
 export const draftsRouter = express.Router();
 draftsRouter.use(authenticateToken);
@@ -573,13 +575,13 @@ draftsRouter.post("/", requireRank("moderator"), async (req, res) => {
   } catch (error) {
     console.error("Saved listing lookup error:", error);
   }
-  const searchDeadline = Date.now() + 34000;
+  const searchDeadline = Date.now() + 20000;
   let found = [];
   try {
     found = await Promise.race([
       searchPublicDrafts(parsed.value, saved, searchDeadline),
       new Promise((resolve) => {
-        setTimeout(() => resolve(null), 45000);
+        setTimeout(() => resolve(null), 26000);
       }),
     ]);
   } catch (error) {
