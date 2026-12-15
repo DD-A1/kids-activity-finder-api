@@ -1,726 +1,637 @@
-import { randomUUID } from "node:crypto";
-import express from "express";
-import { db } from "../db/client.js";
-import { authenticateToken } from "../middleware/authenticateToken.js";
-import { requireRank } from "./providers.js";
-import { draftCatalogLimit, selectNewDrafts } from "./draftCatalog.js";
-import { searchPublicDrafts } from "./draftSearch.js";
-import { searchGeminiDrafts } from "./geminiDrafts.js";
+import { isRoundupTitle, readPlace } from "./draftCatalog.js";
 
-// Staff drafts reuse the activity and event insert columns.
-// Activities stay publication_status PENDING_REVIEW.
-// Events stay status PENDING_REVIEW.
-// Nothing here publishes a listing or writes user_roles.
-// When process.env.GEMINI_API_KEY is set, the same request asks Gemini.
-// The public-page search always runs as well. Listings it finds are saved
-// even when Gemini is slow, empty, or errors. The key is not logged.
+// Staff search uses Gemini only when GEMINI_API_KEY is set on the server.
+// The key is read from process.env.GEMINI_API_KEY and is not written here.
+// A missing key returns null. An empty list means the call failed or no row
+// was usable. The drafts route then uses the public-page search.
 
-export const draftsRouter = express.Router();
-draftsRouter.use(authenticateToken);
+const maxListings = 30;
+const requestTimeoutMs = 25000;
 
-const establishedCategories = [
-  ["SPORTS", "Sports"],
-  ["EDUCATION", "Education"],
-  ["ARTS_AND_CRAFTS", "Arts and Crafts"],
-  ["MUSIC", "Music"],
-  ["RECREATION", "Recreation"],
-  ["READING_AND_LITERACY", "Reading and Literacy"],
-  ["STEM_AND_TECHNOLOGY", "STEM and Technology"],
+const categories = [
+  [
+    "SPORTS",
+    [
+      "sports",
+      "sport",
+      "soccer",
+      "swimming",
+      "swim",
+      "baseball",
+      "basketball",
+      "gymnastics",
+      "skating",
+      "cheer",
+      "tennis",
+      "football",
+      "softball",
+      "lacrosse",
+    ],
+  ],
+  ["EDUCATION", ["education", "learning"]],
+  ["ARTS_AND_CRAFTS", ["arts and crafts", "arts", "crafts"]],
+  ["MUSIC", ["music", "choir", "piano"]],
+  ["RECREATION", ["recreation", "playground", "zoo", "aquarium"]],
+  ["READING_AND_LITERACY", ["reading", "literacy", "storytime", "story time"]],
+  ["STEM_AND_TECHNOLOGY", ["stem", "science", "technology"]],
 ];
 
-const defaultTimezone = "America/New_York";
+const categoryCodes = new Set(categories.map(([code]) => code));
 
-const readRequest = (body) => {
-  const request = String(body?.request || "").trim();
-  if (!request) return { error: "Type a request." };
-  if (request.length > 1000) {
-    return { error: "Request must be 1000 characters or less." };
+const geminiKey = () => {
+  const value = process.env.GEMINI_API_KEY;
+  if (typeof value !== "string") return "";
+  const trimmed = value.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1).trim();
   }
-  return { value: request };
+  return trimmed;
 };
 
-const clock = (value) => {
-  const [hourText, minute] = String(value || "").split(":");
-  const hour = Number(hourText);
-  if (!Number.isInteger(hour) || !minute) return "";
-  const suffix = hour >= 12 ? "PM" : "AM";
-  const hour12 = hour % 12 || 12;
-  return `${hour12}:${minute} ${suffix}`;
+const clip = (value, max) => {
+  const text = String(value || "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (text.length <= max) return text;
+  return text.slice(0, max).trim();
 };
 
-const timeLabel = (item) =>
-  item.endTime
-    ? `${clock(item.startTime)} to ${clock(item.endTime)}`
-    : clock(item.startTime);
+const titleKey = (value) =>
+  String(value || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[–—]/g, "-")
+    .replace(/\bcamps\b/g, "camp");
 
-const priceNote = (item) => {
-  if (item.priceKnown === true && Number(item.priceAmount) > 0)
-    return `Price $${item.priceAmount}.`;
-  if (item.priceKnown === true) return "Free.";
-  if (item.priceKnown === false) return "Price was not listed.";
-  if (item.ticketed) return "Ticketed. Confirm the price before publishing.";
-  return "Free.";
+const linkKey = (value) => {
+  const raw = String(value || "").trim();
+  if (!raw) return "";
+  try {
+    const parsed = new URL(raw);
+    parsed.hash = "";
+    const host = parsed.hostname.replace(/^www\./i, "").toLowerCase();
+    const path = parsed.pathname.replace(/\/$/, "");
+    return `${host}${path}${parsed.search}`.toLowerCase();
+  } catch {
+    return raw.toLowerCase();
+  }
 };
 
-const listingText = (item) => {
-  const image = item.imageUrl ? ` Public image: ${item.imageUrl}` : "";
-  const link = item.registrationUrl ? ` Page: ${item.registrationUrl}` : "";
-  const when = [item.date, timeLabel(item)].filter(Boolean).join(", ");
-  return (
-    [
-      item.summary,
-      item.age,
-      when ? `${when}.` : "",
-      placeLine(item),
-      priceNote(item),
-    ]
-      .filter(Boolean)
-      .join(" ") +
-    image +
-    link
+const publicUrl = (value) => {
+  const raw = String(value || "").trim();
+  if (!raw) return "";
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    if (parsed.username || parsed.password) return "";
+    const host = parsed.hostname.toLowerCase();
+    if (!host || host === "localhost" || host.endsWith(".local")) return "";
+    if (
+      /^(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[0-1])\.)/.test(
+        host,
+      )
+    )
+      return "";
+    return parsed.toString();
+  } catch {
+    return "";
+  }
+};
+
+const namedCategories = (request) => {
+  const text = String(request || "");
+  const hits = [];
+  for (const [code, words] of categories) {
+    let index = -1;
+    for (const word of words) {
+      const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const found = text.search(new RegExp(`\\b${escaped}\\b`, "i"));
+      if (found >= 0 && (index < 0 || found < index)) index = found;
+    }
+    if (index >= 0) hits.push({ code, index });
+  }
+  hits.sort((left, right) => left.index - right.index);
+  return hits.map((hit) => hit.code);
+};
+
+const categoryCode = (row, request) => {
+  const raw = String(row?.category || row?.categoryCode || "")
+    .trim()
+    .toUpperCase()
+    .replace(/[\s-]+/g, "_");
+  const named = namedCategories(request);
+  if (categoryCodes.has(raw)) {
+    if (named.length === 0 || named.includes(raw)) return raw;
+    return "";
+  }
+  const label = String(row?.category || row?.categoryCode || "");
+  const match = namedCategories(label)[0] || "";
+  if (!match) return "";
+  if (named.length === 0 || named.includes(match)) return match;
+  return "";
+};
+
+const clock24 = (value) => {
+  const text = String(value || "").trim();
+  const ampm = text.match(/(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)/i);
+  if (ampm) {
+    let hour = Number(ampm[1]);
+    const minute = ampm[2] || "00";
+    const suffix = ampm[3].toLowerCase().replace(/\./g, "");
+    if (hour > 12 || Number(minute) > 59) return "";
+    if (suffix === "pm" && hour < 12) hour += 12;
+    if (suffix === "am" && hour === 12) hour = 0;
+    return `${String(hour).padStart(2, "0")}:${minute}`;
+  }
+  const plain = text.match(/\b(\d{1,2}):(\d{2})(?::\d{2})?\b/);
+  if (!plain) return "";
+  const hour = Number(plain[1]);
+  if (hour > 23 || Number(plain[2]) > 59) return "";
+  return `${String(hour).padStart(2, "0")}:${plain[2]}`;
+};
+
+const monthNumbers = {
+  jan: 1,
+  january: 1,
+  feb: 2,
+  february: 2,
+  mar: 3,
+  march: 3,
+  apr: 4,
+  april: 4,
+  may: 5,
+  jun: 6,
+  june: 6,
+  jul: 7,
+  july: 7,
+  aug: 8,
+  august: 8,
+  sep: 9,
+  sept: 9,
+  september: 9,
+  oct: 10,
+  october: 10,
+  nov: 11,
+  november: 11,
+  dec: 12,
+  december: 12,
+};
+
+const isoDay = (year, month, day) => {
+  if (month < 1 || month > 12 || day < 1 || day > 31) return "";
+  const date = new Date(Date.UTC(year, month - 1, day));
+  if (
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day
+  )
+    return "";
+  return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+};
+
+const isoDate = (value) => {
+  const text = String(value || "").trim();
+  const iso = text.match(/(\d{4})-(\d{2})-(\d{2})/);
+  if (iso) return isoDay(Number(iso[1]), Number(iso[2]), Number(iso[3]));
+  const named = text.match(
+    /\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(\d{1,2})(?:st|nd|rd|th)?(?:,)?\s+(\d{4})\b/i,
   );
-};
-
-const ensureCategories = async (client) => {
-  for (const [code, name] of establishedCategories) {
-    await client.query(
-      `INSERT INTO activity_categories (category_code, category_name, display_order)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (category_code) DO NOTHING`,
-      [code, name, establishedCategories.findIndex((item) => item[0] === code)],
+  if (named)
+    return isoDay(
+      Number(named[3]),
+      monthNumbers[named[1].toLowerCase()],
+      Number(named[2]),
     );
+  const us = text.match(/\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/);
+  if (us) return isoDay(Number(us[3]), Number(us[1]), Number(us[2]));
+  return "";
+};
+
+const ageFromText = (text) => {
+  const value = String(text || "");
+  const span =
+    value.match(
+      /\b(?:ages?|aged)\s*(\d{1,2})\s*(?:-|–|—|to|through)\s*(\d{1,2})\b/i,
+    ) ||
+    value.match(
+      /\b(\d{1,2})\s*(?:-|–|—|to|through)\s*(\d{1,2})\s*(?:years?|yrs?)\b/i,
+    );
+  if (span && Number(span[1]) <= Number(span[2]) && Number(span[2]) <= 18) {
+    const minimum = Number(span[1]);
+    const maximum = Number(span[2]);
+    return {
+      minimumAgeMonths: minimum * 12,
+      maximumAgeMonths: maximum * 12 + 11,
+      age: `Ages ${minimum} through ${maximum} years.`,
+    };
   }
+  const andUp = value.match(/\bages?\s*(\d{1,2})\s*(?:\+|and up|and older)\b/i);
+  if (andUp && Number(andUp[1]) <= 14) {
+    return {
+      minimumAgeMonths: Number(andUp[1]) * 12,
+      maximumAgeMonths: null,
+      age: `Ages ${andUp[1]} and up.`,
+    };
+  }
+  const months = value.match(/\b(\d{1,2})\s*months?\b/i);
+  if (months && Number(months[1]) <= 36) {
+    return {
+      minimumAgeMonths: Number(months[1]),
+      maximumAgeMonths: null,
+      age: `Ages ${months[1]} months and up.`,
+    };
+  }
+  if (/\ball ages\b/i.test(value))
+    return { minimumAgeMonths: 0, maximumAgeMonths: null, age: "All ages." };
+  if (/\b(kids?|children|child|youth|family)\b/i.test(value)) {
+    return {
+      minimumAgeMonths: 0,
+      maximumAgeMonths: 12 * 12 + 11,
+      age: "Children.",
+    };
+  }
+  return null;
 };
 
-const categoryIdFor = async (client, code) => {
-  const result = await client.query(
-    `SELECT id
-     FROM activity_categories
-     WHERE category_code = $1
-       AND is_active = TRUE`,
-    [code],
-  );
-  return result.rowCount ? result.rows[0].id : null;
-};
-
-const findCityId = async (client, city, cache) => {
-  if (!city) return null;
-  if (cache.has(city)) return cache.get(city);
-  const result = await client.query(
-    `SELECT id
-     FROM geography.cities
-     WHERE city_name ILIKE $1
-     ORDER BY id
-     LIMIT 1`,
-    [city],
-  );
-  const cityId = result.rowCount ? result.rows[0].id : null;
-  cache.set(city, cityId);
-  return cityId;
-};
-
-const findPostalCodeId = async (client, postalCode, cache) => {
-  if (!postalCode) return null;
-  if (cache.has(postalCode)) return cache.get(postalCode);
-  const result = await client.query(
-    `SELECT id
-     FROM geography.postal_codes
-     WHERE postal_code = $1
-     LIMIT 1`,
-    [postalCode],
-  );
-  const postalCodeId = result.rowCount ? result.rows[0].id : null;
-  cache.set(postalCode, postalCodeId);
-  return postalCodeId;
-};
-
-// The activities table requires a provider. This row is not approved and
-// has no membership, so the provider review route cannot grant a role.
-const ensureDraftProvider = async (client) => {
-  const existing = await client.query(
-    `SELECT id
-     FROM providers
-     WHERE display_name = 'ZenGoPlay drafts'
-     ORDER BY id
-     LIMIT 1`,
-  );
-  if (existing.rowCount > 0) return existing.rows[0].id;
-
-  const created = await client.query(
-    `INSERT INTO providers (
-       provider_type,
-       display_name,
-       description,
-       website_url,
-       approval_status,
-       contact_email
-     )
-     VALUES (
-       'ORGANIZATION',
-       'ZenGoPlay drafts',
-       'Holds staff drafts. Not an application. No membership, so review cannot grant a role.',
-       NULL,
-       'PENDING',
-       'drafts@zengoplay.local'
-     )
-     RETURNING id`,
-  );
-  return created.rows[0].id;
-};
-
-const ensureDraftSource = async (client) => {
-  const existing = await client.query(
-    `SELECT id
-     FROM event_sources
-     WHERE source_type = 'STAFF_DRAFT'
-       AND source_name = 'ZenGoPlay drafts'
-     ORDER BY id
-     LIMIT 1`,
-  );
-  if (existing.rowCount > 0) return existing.rows[0].id;
-
-  const created = await client.query(
-    `INSERT INTO event_sources (
-       source_name,
-       canonical_url,
-       source_type,
-       collection_method,
-       permission_status,
-       refresh_interval
-     )
-     VALUES (
-       'ZenGoPlay drafts',
-       'https://kids-activity-finder.local/staff-drafts',
-       'STAFF_DRAFT',
-       'LOCAL_CATALOG',
-       'PUBLIC_RECORD',
-       INTERVAL '1 day'
-     )
-     RETURNING id`,
-  );
-  return created.rows[0].id;
-};
-
-const linkSql = (column) => `
-  ${column} IS NOT NULL
-  AND $2::text IS NOT NULL
-  AND lower(regexp_replace(regexp_replace(${column}, '^https?://(www\\.)?', '', 'i'), '/+$', ''))
-    = lower(regexp_replace(regexp_replace($2, '^https?://(www\\.)?', '', 'i'), '/+$', ''))
-`;
-
-const savedListings = async () => {
-  const result = await db.query(
-    `SELECT btrim(title) AS title, registration_url AS link
-     FROM activities
-     WHERE publication_status IN ('PENDING_REVIEW', 'PUBLISHED', 'REJECTED')
-     UNION
-     SELECT btrim(title), registration_url
-     FROM external_events
-     WHERE status IN ('PENDING_REVIEW', 'PUBLISHED', 'REJECTED')`,
-  );
-  return result.rows;
-};
-
-const existingActivity = async (client, item) => {
-  const result = await client.query(
-    `SELECT publication_status
-     FROM activities
-     WHERE publication_status IN ('PENDING_REVIEW', 'PUBLISHED', 'REJECTED')
-       AND (
-         lower(btrim(title)) = lower(btrim($1))
-         OR (${linkSql("registration_url")})
-       )
-     ORDER BY CASE publication_status
-       WHEN 'REJECTED' THEN 0
-       WHEN 'PENDING_REVIEW' THEN 1
-       ELSE 2
-     END
-     LIMIT 1`,
-    [item.title, item.registrationUrl || null],
-  );
-  return result.rowCount ? result.rows[0].publication_status : null;
-};
-
-const existingEvent = async (client, item) => {
-  const result = await client.query(
-    `SELECT status
-     FROM external_events
-     WHERE status IN ('PENDING_REVIEW', 'PUBLISHED', 'REJECTED')
-       AND (
-         lower(btrim(title)) = lower(btrim($1))
-         OR (${linkSql("registration_url")})
-       )
-     ORDER BY CASE status
-       WHEN 'REJECTED' THEN 0
-       WHEN 'PENDING_REVIEW' THEN 1
-       ELSE 2
-     END
-     LIMIT 1`,
-    [item.title, item.registrationUrl || null],
-  );
-  return result.rowCount ? result.rows[0].status : null;
-};
-
-const skipReason = (status) => {
-  if (status === "REJECTED") return "Already rejected.";
-  if (status === "PUBLISHED") return "Already published.";
-  return "Already waiting for review.";
-};
-
-const publishReady = (item) => {
-  const categories = new Set([
-    "SPORTS",
-    "EDUCATION",
-    "ARTS_AND_CRAFTS",
-    "MUSIC",
-    "RECREATION",
-    "READING_AND_LITERACY",
-    "STEM_AND_TECHNOLOGY",
-  ]);
-  const address = String(item?.address || "");
-  return Boolean(
-    categories.has(item?.categoryCode) &&
-    /^\d{4}-\d{2}-\d{2}$/.test(String(item?.date || "")) &&
-    item.date >= new Date().toISOString().slice(0, 10) &&
-    /^\d{2}:\d{2}$/.test(String(item?.startTime || "")) &&
-    String(item?.age || "").trim() &&
-    !/not on the page/i.test(item.age) &&
-    item.minimumAgeMonths !== null &&
-    item.minimumAgeMonths !== undefined &&
-    (/\d/.test(address) ||
-      /\b(park|center|centre|school|elementary|church|academy|library|museum|ymca|field|gym|pool|playground|club|studio|house|gallery)\b/i.test(
-        address,
-      )) &&
-    item.priceKnown === true &&
-    /^https?:\/\//i.test(item.registrationUrl || "") &&
-    /^https?:\/\//i.test(item.imageUrl || ""),
-  );
-};
-
-const placeLine = (item) => {
-  const parts = [];
-  const push = (value) => {
-    const text = String(value || "").trim();
-    if (!text) return;
-    const haystack = parts.join(", ").toLowerCase();
-    if (haystack.includes(text.toLowerCase())) return;
-    parts.push(text);
+const ageFromMonths = (minimum, maximum) => {
+  const min = Number(minimum);
+  const max =
+    maximum === null || maximum === undefined || maximum === ""
+      ? null
+      : Number(maximum);
+  if (!Number.isInteger(min) || min < 0 || min > 18 * 12) return null;
+  if (
+    max !== null &&
+    (!Number.isInteger(max) || max < min || max > 18 * 12 + 11)
+  )
+    return null;
+  if (min % 12 === 0 && (max === null || max % 12 === 11)) {
+    const start = min / 12;
+    if (max === null)
+      return {
+        minimumAgeMonths: min,
+        maximumAgeMonths: null,
+        age: `Ages ${start} and up.`,
+      };
+    return {
+      minimumAgeMonths: min,
+      maximumAgeMonths: max,
+      age: `Ages ${start} through ${Math.floor(max / 12)} years.`,
+    };
+  }
+  return {
+    minimumAgeMonths: min,
+    maximumAgeMonths: max,
+    age:
+      max === null
+        ? `Ages ${min} months and up.`
+        : `Ages ${min} through ${max} months.`,
   };
-  push(item.venue);
-  String(item.address || "")
-    .split(",")
-    .forEach(push);
-  return parts.join(", ");
 };
 
-const presentDraft = (item, id) => ({
-  id,
-  title: item.title,
-  category_code: item.categoryCode,
-  date: item.date || null,
-  time: timeLabel(item) || null,
-  age: item.age || null,
-  place: placeLine(item) || null,
-  price: item.priceKnown
-    ? Number(item.priceAmount) > 0
-      ? `$${item.priceAmount}`
-      : "Free"
-    : null,
-  image_url: item.imageUrl,
-  page_url: item.registrationUrl || null,
-  publication_status: "PENDING_REVIEW",
+const childAges = (ages, title) => {
+  if (!ages) return false;
+  if (/\badults?\b/i.test(title) && /all ages/i.test(ages.age)) return false;
+  if (ages.minimumAgeMonths >= 18 * 12) return false;
+  if (ages.maximumAgeMonths === null || ages.maximumAgeMonths === undefined) {
+    return ages.minimumAgeMonths <= 14 * 12;
+  }
+  return (
+    ages.maximumAgeMonths <= 18 * 12 + 11 && ages.minimumAgeMonths < 18 * 12
+  );
+};
+
+const priceAmount = (row) => {
+  const raw = row?.priceAmount ?? row?.price ?? row?.cost;
+  if (raw === undefined || raw === null || String(raw).trim() === "")
+    return null;
+  const text = String(raw).trim();
+  if (/\bfree\b/i.test(text) && !/\$?\d/.test(text)) return 0;
+  const amount = Number(text.replace(/[$,]/g, ""));
+  if (Number.isFinite(amount) && amount >= 0) return amount;
+  const found = text.match(/\$?\s*(\d+(?:\.\d{1,2})?)/);
+  if (!found) return /\bfree\b/i.test(text) ? 0 : null;
+  const parsed = Number(found[1]);
+  if (!Number.isFinite(parsed) || parsed < 0) return null;
+  return parsed;
+};
+
+const addressOk = (address) => {
+  const text = String(address || "");
+  if (!text || /not on the page|not in the request/i.test(text)) return false;
+  return (
+    /\d/.test(text) ||
+    /\b(park|center|centre|school|elementary|church|academy|library|museum|ymca|field|gym|pool|playground|club|studio|house|gallery)\b/i.test(
+      text,
+    )
+  );
+};
+
+const normalizePlace = (place, request) => {
+  const text = `${place?.city || ""} ${request || ""}`;
+  if (/\batlanta\b/i.test(text)) {
+    return {
+      city: "Atlanta",
+      stateName: place?.stateName || "Georgia",
+      stateAbbr: place?.stateAbbr || "GA",
+      timezone: place?.timezone || "America/New_York",
+      label: "Atlanta, Georgia",
+    };
+  }
+  return place;
+};
+
+const mentionsPlace = (item, place) => {
+  const city = String(place?.city || "")
+    .trim()
+    .toLowerCase();
+  if (!city) return true;
+  const own = `${item.venue} ${item.address} ${item.city || ""}`.toLowerCase();
+  if (own.includes(city)) return true;
+  if (city === "atlanta") return /\batlanta\b/.test(own);
+  return false;
+};
+
+const savedIndex = (rows) => {
+  const titles = new Set();
+  const links = new Set();
+  for (const row of rows || []) {
+    const title = titleKey(row?.title);
+    const link = linkKey(row?.link || row?.registrationUrl);
+    if (title) titles.add(title);
+    if (link) links.add(link);
+  }
+  return { titles, links };
+};
+
+const alreadySaved = (item, blocked) => {
+  const title = titleKey(item.title);
+  const link = linkKey(item.registrationUrl);
+  return Boolean(
+    (title && blocked.titles.has(title)) || (link && blocked.links.has(link)),
+  );
+};
+
+const listingsIn = (parsed) => {
+  if (Array.isArray(parsed)) return parsed;
+  if (Array.isArray(parsed?.listings)) return parsed.listings;
+  if (Array.isArray(parsed?.events)) return parsed.events;
+  if (Array.isArray(parsed?.activities)) return parsed.activities;
+  return [];
+};
+
+const balancedSlices = (text) => {
+  const slices = [];
+  const closers = { "{": "}", "[": "]" };
+  for (let start = 0; start < text.length; start += 1) {
+    const closer = closers[text[start]];
+    if (!closer) continue;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let index = start; index < text.length; index += 1) {
+      const char = text[index];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (char === "\\") escaped = true;
+        else if (char === '"') inString = false;
+        continue;
+      }
+      if (char === '"') inString = true;
+      else if (char === text[start]) depth += 1;
+      else if (char === closer) {
+        depth -= 1;
+        if (depth === 0) {
+          slices.push(text.slice(start, index + 1));
+          break;
+        }
+      }
+    }
+  }
+  return slices;
+};
+
+const parsePayload = (text) => {
+  const raw = String(text || "").trim();
+  if (!raw) return [];
+  const fenced = [...raw.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)].map(
+    (match) => match[1],
+  );
+  const sources = fenced.length ? fenced : [raw];
+  let best = [];
+  for (const source of sources) {
+    for (const slice of balancedSlices(source)) {
+      try {
+        const rows = listingsIn(JSON.parse(slice));
+        if (rows.length > best.length) best = rows;
+      } catch {
+        // A note can contain braces that are not the listing JSON.
+      }
+    }
+  }
+  return best;
+};
+
+const listingFromRow = (row, request, place, today) => {
+  const title = clip(row?.title, 180);
+  if (!title || title.length < 3 || isRoundupTitle(title)) return null;
+  const category = categoryCode(row, request);
+  const date = isoDate(row?.date);
+  const startTime = clock24(row?.startTime || row?.time);
+  const endTime = clock24(row?.endTime);
+  const ages =
+    ageFromText(row?.age) ||
+    ageFromMonths(row?.minimumAgeMonths, row?.maximumAgeMonths);
+  const amount = priceAmount(row);
+  const link = publicUrl(row?.link || row?.registrationUrl || row?.pageUrl);
+  const imageUrl = publicUrl(row?.imageUrl || row?.picture || row?.image);
+  const venue = clip(row?.venue, 255);
+  const city = clip(row?.city || place?.city, 120);
+  const street = clip(row?.address, 255);
+  const address = clip(
+    street && city && street.toLowerCase().includes(city.toLowerCase())
+      ? street
+      : [street, city].filter(Boolean).join(", "),
+    255,
+  );
+  if (
+    !category ||
+    !date ||
+    date < today ||
+    !startTime ||
+    !ages ||
+    !childAges(ages, title)
+  )
+    return null;
+  if (!addressOk(address) || amount === null || !link || !imageUrl) return null;
+  const kind = /\b(class|classes|camp|lesson|program|practice)\b/i.test(title)
+    ? "activity"
+    : "event";
+  const item = {
+    kind,
+    origin: "gemini",
+    title,
+    categoryCode: category,
+    date,
+    startTime,
+    endTime: endTime || null,
+    minimumAgeMonths: ages.minimumAgeMonths,
+    maximumAgeMonths: ages.maximumAgeMonths,
+    age: ages.age,
+    venue,
+    address,
+    city: city || null,
+    postalCode: String(row?.postalCode || "").match(/\b\d{5}\b/)?.[0] || null,
+    ticketed: amount > 0,
+    priceKnown: true,
+    priceAmount: amount,
+    registrationUrl: link,
+    imageUrl,
+    imageAlt: `Public image for ${clip(title, 120)}.`,
+    summary: "Found with Gemini from a public page. Not published.",
+    timezone: place?.timezone || "America/New_York",
+    keywords: [],
+  };
+  if (!mentionsPlace(item, place)) return null;
+  return item;
+};
+
+export const draftsFromGeminiText = (text, request, savedRows = []) => {
+  let rows = [];
+  try {
+    rows = parsePayload(text);
+  } catch {
+    return [];
+  }
+  const place = normalizePlace(readPlace(request), request);
+  const today = new Date().toISOString().slice(0, 10);
+  const blocked = savedIndex(savedRows);
+  const seen = new Set();
+  const ready = [];
+  for (const row of rows) {
+    if (ready.length >= maxListings) break;
+    const item = listingFromRow(row, request, place, today);
+    if (!item || alreadySaved(item, blocked)) continue;
+    const title = titleKey(item.title);
+    const link = linkKey(item.registrationUrl);
+    if (seen.has(title) || seen.has(link)) continue;
+    seen.add(title);
+    seen.add(link);
+    blocked.titles.add(title);
+    if (link) blocked.links.add(link);
+    ready.push(item);
+  }
+  return ready;
+};
+
+const promptFor = (request, place) => {
+  const today = new Date().toISOString().slice(0, 10);
+  const where = place?.label || place?.city || "the place named in the request";
+  const named = namedCategories(request);
+  const categoryLine = named.length
+    ? `Use only these categories: ${named.join(", ")}.`
+    : `Choose one category for each listing: ${[...categoryCodes].join(", ")}.`;
+  return [
+    "Find real children's activities or events for a parent.",
+    `Request: ${request}`,
+    `Place: ${where}.`,
+    categoryLine,
+    `Today is ${today}. Return up to 30 listings. Each listing needs a category, a date on or after today, a start time, an age, a street or venue address in that place, a price (0 when free), an https page link, and an https picture link.`,
+    "Use dates as YYYY-MM-DD and times as HH:MM. Children only. Skip adult events.",
+    'Reply with JSON only, in this shape: {"listings":[{"title":"","category":"SPORTS","date":"YYYY-MM-DD","startTime":"HH:MM","age":"Ages 6 through 10 years.","venue":"","address":"","city":"","priceAmount":0,"link":"","imageUrl":""}]}',
+  ].join("\n");
+};
+
+const responseText = (payload) => {
+  const parts = payload?.candidates?.[0]?.content?.parts || [];
+  const visible = parts.filter((part) => part?.text && part.thought !== true);
+  const chosen = visible.length ? visible : parts.filter((part) => part?.text);
+  return chosen.map((part) => part.text).join("\n");
+};
+
+const groundedBody = (request, place) => ({
+  contents: [{ role: "user", parts: [{ text: promptFor(request, place) }] }],
+  tools: [{ google_search: {} }],
+  generationConfig: { temperature: 0.2 },
 });
 
-const insertActivity = async (
-  client,
-  item,
-  userId,
-  providerId,
-  categoryId,
-  cityId,
-  postalCodeId,
-) => {
-  const text = listingText(item);
-  const listedPrice = item.priceKnown === true && Number(item.priceAmount) > 0;
-  const created = await client.query(
-    `INSERT INTO activities (
-       provider_id,
-       created_by_user_id,
-       title,
-       short_description,
-       description,
-       activity_format,
-       minimum_age_months,
-       maximum_age_months,
-       is_free,
-       price_amount,
-       registration_url,
-       publication_status
-     )
-     VALUES ($1, $2, $3, $4, $5, 'IN_PERSON', $6, $7, $8, $9, $10, 'PENDING_REVIEW')
-     RETURNING id`,
-    [
-      providerId,
-      userId,
-      item.title,
-      text.slice(0, 500),
-      text,
-      item.minimumAgeMonths,
-      item.maximumAgeMonths,
-      !listedPrice,
-      listedPrice ? Number(item.priceAmount) : null,
-      item.registrationUrl,
-    ],
-  );
-  const activityId = created.rows[0].id;
+const jsonBody = (request, place) => ({
+  contents: [{ role: "user", parts: [{ text: promptFor(request, place) }] }],
+  generationConfig: {
+    temperature: 0.2,
+    responseMimeType: "application/json",
+  },
+});
 
-  await client.query(
-    `INSERT INTO activity_category_links (activity_id, category_id, is_primary)
-     VALUES ($1, $2, TRUE)`,
-    [activityId, categoryId],
-  );
+const geminiModel = "gemini-2.5-flash";
 
-  const location = await client.query(
-    `INSERT INTO activity_locations (
-       activity_id,
-       address_line_1,
-       city_id,
-       postal_code_id,
-       online_url,
-       location_notes
-     )
-     VALUES ($1, $2, $3, $4, $5, $6)
-     RETURNING id`,
-    [
-      activityId,
-      item.address || null,
-      cityId,
-      postalCodeId,
-      item.registrationUrl,
-      item.venue || null,
-    ],
-  );
-
-  if (item.date) {
-    const allDay = !item.startTime;
-    await client.query(
-      `INSERT INTO activity_sessions (
-         activity_id,
-         activity_location_id,
-         session_date,
-         start_time,
-         end_time,
-         timezone,
-         is_all_day,
-         status
-       )
-       VALUES ($1, $2, $3::date, $4::time, $5::time, $6, $7, 'SCHEDULED')`,
-      [
-        activityId,
-        location.rows[0].id,
-        item.date,
-        allDay ? null : item.startTime,
-        allDay ? null : item.endTime,
-        item.timezone || defaultTimezone,
-        allDay,
-      ],
-    );
-  }
-
-  if (item.imageUrl) {
-    await client.query(
-      `INSERT INTO activity_images (
-         activity_id,
-         storage_key,
-         media_url,
-         alt_text,
-         sort_order,
-         is_primary,
-         moderation_status,
-         rights_confirmed_at
-       )
-       VALUES ($1, $2, $3, $4, 0, TRUE, 'PENDING', CURRENT_TIMESTAMP)`,
-      [
-        activityId,
-        `external/${activityId}/${randomUUID()}`,
-        item.imageUrl,
-        item.imageAlt,
-      ],
-    );
-  }
-
-  return activityId;
-};
-
-const insertEvent = async (
-  client,
-  item,
-  userId,
-  sourceId,
-  categoryId,
-  cityId,
-  postalCodeId,
-) => {
-  const text = listingText(item);
-  const created = await client.query(
-    `INSERT INTO external_events (
-       title,
-       description,
-       event_date,
-       start_at,
-       end_at,
-       timezone,
-       venue_name,
-       address_line_1,
-       city_id,
-       postal_code_id,
-       price_amount,
-       currency_code,
-       registration_url,
-       status
-     )
-     VALUES (
-       $1,
-       $2,
-       $3::date,
-       CASE
-         WHEN $4::text IS NULL THEN NULL
-         ELSE ($3::text || ' ' || $4::text)::timestamp AT TIME ZONE $5
-       END,
-       CASE
-         WHEN $6::text IS NULL OR $4::text IS NULL THEN NULL
-         ELSE ($3::text || ' ' || $6::text)::timestamp AT TIME ZONE $5
-       END,
-       $5,
-       $7,
-       $8,
-       $9,
-       $10,
-       $11,
-       $12,
-       $13,
-       'PENDING_REVIEW'
-     )
-     RETURNING id`,
-    [
-      item.title,
-      text,
-      item.date,
-      item.startTime,
-      item.timezone || defaultTimezone,
-      item.endTime,
-      item.venue || null,
-      item.address || null,
-      cityId,
-      postalCodeId,
-      item.priceKnown === true ? Number(item.priceAmount) : null,
-      item.priceKnown === true ? "USD" : null,
-      item.registrationUrl,
-    ],
-  );
-  const eventId = created.rows[0].id;
-
-  await client.query(
-    `INSERT INTO event_source_links (
-       external_event_id,
-       event_source_id,
-       source_record_id,
-       normalized_source_url,
-       image_rights_confirmed_at,
-       image_attribution
-     )
-     VALUES (
-       $1,
-       $2,
-       $3,
-       $4,
-       CASE WHEN $5::text IS NULL THEN NULL ELSE CURRENT_TIMESTAMP END,
-       $5
-     )`,
-    [
-      eventId,
-      sourceId,
-      `category:${categoryId}:${eventId}`,
-      item.registrationUrl,
-      item.imageUrl,
-    ],
-  );
-
-  await client.query(
-    `INSERT INTO event_change_history (
-       external_event_id,
-       actor_user_id,
-       change_source,
-       change_summary
-     )
-     VALUES ($1, $2, 'STAFF', $3)`,
-    [
-      eventId,
-      userId,
-      `Staff draft in category ${item.categoryCode}. Status PENDING_REVIEW.`,
-    ],
-  );
-
-  return eventId;
-};
-
-draftsRouter.post("/", requireRank("moderator"), async (req, res) => {
-  const parsed = readRequest(req.body);
-  if (parsed.error) return res.status(400).json({ error: parsed.error });
-
-  let picked = [];
-  let source = "none";
-  let saved = [];
-  try {
-    saved = await savedListings();
-  } catch (error) {
-    console.error("Saved listing lookup error:", error);
-  }
-  const publicSearch = searchPublicDrafts(parsed.value, saved).catch(
-    (error) => {
-      console.error("Staff draft search error:", error);
-      return [];
+const callGemini = async (key, modelName, body, signal) => {
+  const response = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`,
+    {
+      method: "POST",
+      redirect: "follow",
+      signal,
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": key,
+      },
+      body: JSON.stringify(body),
     },
   );
-  let geminiRows = [];
+  return response;
+};
+
+const listingsFromResponse = async (response, request, savedRows) => {
+  if (!response.ok) {
+    await response.text().catch(() => "");
+    console.error("Gemini draft search error:", response.status);
+    return { status: response.status, listings: [] };
+  }
+  const payload = await response.json();
+  const listings = draftsFromGeminiText(
+    responseText(payload),
+    request,
+    savedRows,
+  );
+  return { status: response.status, listings };
+};
+
+export const searchGeminiDrafts = async (request, savedRows = []) => {
+  const key = geminiKey();
+  if (!key) return null;
+
+  const place = normalizePlace(readPlace(request), request);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), requestTimeoutMs);
   try {
-    const gemini = await searchGeminiDrafts(parsed.value, saved);
-    geminiRows = Array.isArray(gemini) ? gemini : [];
+    const structured = await callGemini(
+      key,
+      geminiModel,
+      jsonBody(request, place),
+      controller.signal,
+    );
+    const first = await listingsFromResponse(structured, request, savedRows);
+    if (first.listings.length > 0) return first.listings.slice(0, maxListings);
+    if (first.status === 404) return [];
+    const grounded = await callGemini(
+      key,
+      geminiModel,
+      groundedBody(request, place),
+      controller.signal,
+    );
+    const second = await listingsFromResponse(grounded, request, savedRows);
+    return second.listings.slice(0, maxListings);
   } catch (error) {
-    console.error("Gemini draft search error:", error);
-  }
-  const found = await publicSearch;
-  const seen = new Set();
-  const addListing = (item) => {
-    const title = String(item?.title || "")
-      .trim()
-      .toLowerCase();
-    const link = String(item?.registrationUrl || "")
-      .trim()
-      .toLowerCase();
-    if (!title) return;
-    const key = `${title}|${link}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    picked.push(item);
-  };
-  for (const item of Array.isArray(found) ? found : []) addListing(item);
-  if (picked.length > 0) source = "web_search";
-  if (picked.length < 30) {
-    const titles = saved.map((row) => row.title);
-    for (const item of selectNewDrafts(geminiRows, titles).create.filter(
-      publishReady,
-    )) {
-      if (picked.length >= 30) break;
-      addListing(item);
-    }
-    if (source === "none" && picked.length > 0) source = "gemini";
-  }
-  if (picked.length === 0) {
-    return res.json({
-      source,
-      limit: draftCatalogLimit,
-      message:
-        "No new child-friendly listings with category, date, time, age, address, price, link, and picture were found. Nothing was saved.",
-      activities: [],
-      events: [],
-      skipped: [],
-    });
-  }
-
-  const client = await db.connect();
-  const activities = [];
-  const events = [];
-  const skipped = [];
-
-  try {
-    await client.query("BEGIN");
-    await ensureCategories(client);
-
-    let providerId = null;
-    let sourceId = null;
-    const cities = new Map();
-    const postalCodes = new Map();
-
-    for (const item of picked) {
-      const categoryId = await categoryIdFor(client, item.categoryCode);
-      if (!categoryId) {
-        await client.query("ROLLBACK");
-        return res.status(500).json({ error: "Choose a category." });
-      }
-
-      const cityId = await findCityId(client, item.city, cities);
-      const postalCodeId = await findPostalCodeId(
-        client,
-        item.postalCode,
-        postalCodes,
-      );
-
-      if (item.kind !== "event" || !item.date) {
-        const status = await existingActivity(client, item);
-        if (status) {
-          skipped.push({
-            kind: "activity",
-            title: item.title,
-            reason: skipReason(status),
-          });
-          continue;
-        }
-        if (!providerId) providerId = await ensureDraftProvider(client);
-        const activityId = await insertActivity(
-          client,
-          item,
-          req.user.id,
-          providerId,
-          categoryId,
-          cityId,
-          postalCodeId,
-        );
-        activities.push(presentDraft(item, activityId));
-        continue;
-      }
-
-      const status = await existingEvent(client, item);
-      if (status) {
-        skipped.push({
-          kind: "event",
-          title: item.title,
-          reason: skipReason(status),
-        });
-        continue;
-      }
-      if (!sourceId) sourceId = await ensureDraftSource(client);
-      const eventId = await insertEvent(
-        client,
-        item,
-        req.user.id,
-        sourceId,
-        categoryId,
-        cityId,
-        postalCodeId,
-      );
-      events.push(presentDraft(item, eventId));
-    }
-
-    await client.query("COMMIT");
-
-    const created = activities.length + events.length;
-    return res.status(created > 0 ? 201 : 200).json({
-      source,
-      limit: draftCatalogLimit,
-      message:
-        created > 0
-          ? `Drafts saved for review: ${[...activities, ...events].map((item) => item.title).join(", ")}. They are not published.`
-          : "Nothing new was saved. Matching listings are already waiting, already published, or already rejected.",
-      activities,
-      events,
-      skipped,
-    });
-  } catch (error) {
-    await client.query("ROLLBACK");
-    console.error("Staff draft error:", error);
-    return res.status(500).json({ error: "Unable to save drafts for review." });
+    const message = String(error?.message || "Gemini request failed")
+      .split(key)
+      .join("[key]");
+    console.error("Gemini draft search error:", message);
+    return [];
   } finally {
-    client.release();
+    clearTimeout(timer);
   }
-});
+};

@@ -582,14 +582,14 @@ draftsRouter.post("/", requireRank("moderator"), async (req, res) => {
       return [];
     },
   );
-  let geminiRows = [];
-  try {
-    const gemini = await searchGeminiDrafts(parsed.value, saved);
-    geminiRows = Array.isArray(gemini) ? gemini : [];
-  } catch (error) {
-    console.error("Gemini draft search error:", error);
-  }
-  const found = await publicSearch;
+  const geminiSearch = searchGeminiDrafts(parsed.value, saved).catch(
+    (error) => {
+      console.error("Gemini draft search error:", error);
+      return [];
+    },
+  );
+  const [found, gemini] = await Promise.all([publicSearch, geminiSearch]);
+  const geminiRows = Array.isArray(gemini) ? gemini : [];
   const seen = new Set();
   const addListing = (item) => {
     const title = String(item?.title || "")
@@ -604,18 +604,19 @@ draftsRouter.post("/", requireRank("moderator"), async (req, res) => {
     seen.add(key);
     picked.push(item);
   };
-  for (const item of Array.isArray(found) ? found : []) addListing(item);
-  if (picked.length > 0) source = "web_search";
-  if (picked.length < 30) {
-    const titles = saved.map((row) => row.title);
-    for (const item of selectNewDrafts(geminiRows, titles).create.filter(
-      publishReady,
-    )) {
-      if (picked.length >= 30) break;
-      addListing(item);
-    }
-    if (source === "none" && picked.length > 0) source = "gemini";
+  const titles = saved.map((row) => row.title);
+  for (const item of selectNewDrafts(geminiRows, titles).create.filter(
+    publishReady,
+  )) {
+    if (picked.length >= 30) break;
+    addListing(item);
   }
+  if (picked.length > 0) source = "gemini";
+  for (const item of Array.isArray(found) ? found : []) {
+    if (picked.length >= 30) break;
+    addListing(item);
+  }
+  if (source === "none" && picked.length > 0) source = "web_search";
   if (picked.length === 0) {
     return res.json({
       source,
