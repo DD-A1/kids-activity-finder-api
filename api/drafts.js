@@ -197,34 +197,97 @@ const ensureDraftSource = async (client) => {
   return created.rows[0].id;
 };
 
-const existingActivity = async (client, title) => {
+const linkSql = (column) => `
+  ${column} IS NOT NULL
+  AND $2::text IS NOT NULL
+  AND lower(regexp_replace(regexp_replace(${column}, '^https?://(www\\.)?', '', 'i'), '/+$', ''))
+    = lower(regexp_replace(regexp_replace($2, '^https?://(www\\.)?', '', 'i'), '/+$', ''))
+`;
+
+const savedListings = async () => {
+  const result = await db.query(
+    `SELECT btrim(title) AS title, registration_url AS link
+     FROM activities
+     WHERE publication_status IN ('PENDING_REVIEW', 'PUBLISHED', 'REJECTED')
+     UNION
+     SELECT btrim(title), registration_url
+     FROM external_events
+     WHERE status IN ('PENDING_REVIEW', 'PUBLISHED', 'REJECTED')`,
+  );
+  return result.rows;
+};
+
+const existingActivity = async (client, item) => {
   const result = await client.query(
     `SELECT publication_status
      FROM activities
-     WHERE lower(title) = lower($1)
-       AND publication_status IN ('PENDING_REVIEW', 'PUBLISHED')
-     ORDER BY CASE publication_status WHEN 'PENDING_REVIEW' THEN 0 ELSE 1 END
+     WHERE publication_status IN ('PENDING_REVIEW', 'PUBLISHED', 'REJECTED')
+       AND (
+         lower(btrim(title)) = lower(btrim($1))
+         OR (${linkSql("registration_url")})
+       )
+     ORDER BY CASE publication_status
+       WHEN 'REJECTED' THEN 0
+       WHEN 'PENDING_REVIEW' THEN 1
+       ELSE 2
+     END
      LIMIT 1`,
-    [title],
+    [item.title, item.registrationUrl || null],
   );
   return result.rowCount ? result.rows[0].publication_status : null;
 };
 
-const existingEvent = async (client, title) => {
+const existingEvent = async (client, item) => {
   const result = await client.query(
     `SELECT status
      FROM external_events
-     WHERE lower(title) = lower($1)
-       AND status IN ('PENDING_REVIEW', 'PUBLISHED')
-     ORDER BY CASE status WHEN 'PENDING_REVIEW' THEN 0 ELSE 1 END
+     WHERE status IN ('PENDING_REVIEW', 'PUBLISHED', 'REJECTED')
+       AND (
+         lower(btrim(title)) = lower(btrim($1))
+         OR (${linkSql("registration_url")})
+       )
+     ORDER BY CASE status
+       WHEN 'REJECTED' THEN 0
+       WHEN 'PENDING_REVIEW' THEN 1
+       ELSE 2
+     END
      LIMIT 1`,
-    [title],
+    [item.title, item.registrationUrl || null],
   );
   return result.rowCount ? result.rows[0].status : null;
 };
 
-const skipReason = (status) =>
-  status === "PUBLISHED" ? "Already published." : "Already waiting for review.";
+const skipReason = (status) => {
+  if (status === "REJECTED") return "Already rejected.";
+  if (status === "PUBLISHED") return "Already published.";
+  return "Already waiting for review.";
+};
+
+const publishReady = (item) => {
+  const categories = new Set([
+    "SPORTS",
+    "EDUCATION",
+    "ARTS_AND_CRAFTS",
+    "MUSIC",
+    "RECREATION",
+    "READING_AND_LITERACY",
+    "STEM_AND_TECHNOLOGY",
+  ]);
+  const address = String(item?.address || "");
+  return Boolean(
+    categories.has(item?.categoryCode) &&
+    /^\d{4}-\d{2}-\d{2}$/.test(String(item?.date || "")) &&
+    /^\d{2}:\d{2}$/.test(String(item?.startTime || "")) &&
+    String(item?.age || "").trim() &&
+    !/not on the page/i.test(item.age) &&
+    item.minimumAgeMonths !== null &&
+    item.minimumAgeMonths !== undefined &&
+    /\d/.test(address) &&
+    item.priceKnown === true &&
+    /^https?:\/\//i.test(item.registrationUrl || "") &&
+    /^https?:\/\//i.test(item.imageUrl || ""),
+  );
+};
 
 const placeLine = (item) => {
   const parts = [];
@@ -442,10 +505,8 @@ const insertEvent = async (
       item.address || null,
       cityId,
       postalCodeId,
-      item.priceKnown === true && Number(item.priceAmount) > 0
-        ? Number(item.priceAmount)
-        : null,
-      item.priceKnown === true && Number(item.priceAmount) > 0 ? "USD" : null,
+      item.priceKnown === true ? Number(item.priceAmount) : null,
+      item.priceKnown === true ? "USD" : null,
       item.registrationUrl,
     ],
   );
@@ -501,10 +562,17 @@ draftsRouter.post("/", requireRank("moderator"), async (req, res) => {
 
   let picked = [];
   let source = "none";
+  let saved = [];
   try {
-    const found = await searchPublicDrafts(parsed.value);
+    saved = await savedListings();
+  } catch (error) {
+    console.error("Saved listing lookup error:", error);
+  }
+  try {
+    const found = await searchPublicDrafts(parsed.value, saved);
     if (found.length > 0) {
-      picked = selectNewDrafts(found).create;
+      const titles = saved.map((row) => row.title);
+      picked = selectNewDrafts(found, titles).create.filter(publishReady);
       source = "web_search";
     }
   } catch (error) {
@@ -514,7 +582,8 @@ draftsRouter.post("/", requireRank("moderator"), async (req, res) => {
     return res.json({
       source,
       limit: draftCatalogLimit,
-      message: "No public listings were found. Nothing was saved.",
+      message:
+        "No new child-friendly listings with category, date, time, age, address, price, link, and picture were found. Nothing was saved.",
       activities: [],
       events: [],
       skipped: [],
@@ -550,7 +619,7 @@ draftsRouter.post("/", requireRank("moderator"), async (req, res) => {
       );
 
       if (item.kind !== "event" || !item.date) {
-        const status = await existingActivity(client, item.title);
+        const status = await existingActivity(client, item);
         if (status) {
           skipped.push({
             kind: "activity",
@@ -573,7 +642,7 @@ draftsRouter.post("/", requireRank("moderator"), async (req, res) => {
         continue;
       }
 
-      const status = await existingEvent(client, item.title);
+      const status = await existingEvent(client, item);
       if (status) {
         skipped.push({
           kind: "event",
@@ -604,7 +673,7 @@ draftsRouter.post("/", requireRank("moderator"), async (req, res) => {
       message:
         created > 0
           ? `Drafts saved for review: ${[...activities, ...events].map((item) => item.title).join(", ")}. They are not published.`
-          : "Nothing new was saved. Matching listings are already waiting for review or already published.",
+          : "Nothing new was saved. Matching listings are already waiting, already published, or already rejected.",
       activities,
       events,
       skipped,

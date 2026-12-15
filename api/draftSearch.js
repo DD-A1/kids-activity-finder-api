@@ -1,23 +1,22 @@
 import { readPlace, isRoundupTitle } from "./draftCatalog.js";
 
 // Public lookup for staff drafts. No paid API and no secret.
-// DuckDuckGo HTML search finds public pages. Those pages are read for
-// schema.org JSON-LD, a public image, and any date, time, or age they state.
-// If that finds nothing, Wikidata looks up one theater, one class, one show,
-// one festival, and other single venues in that city. Each lookup is separate,
-// so one slow query does not drop the rest. A missing image is filled from the
-// official page when that page has one. If the page has no image, a public
-// photo of that place is used when Wikidata or Wikimedia Commons has one.
-// That photo is kept only after the file URL answers as an image. A guessed
-// file name is never stored. This returns [] when neither source has a
-// specific listing.
+// The place and category come from the request. Any of the seven categories
+// can be named. The search keeps going until it has enough NEW child-friendly
+// activities or events, and it skips titles that are already saved.
+// A listing is kept only when it is for children and the page states every
+// publish field: category, date, time, age, address, price, link, and a
+// picture. Anything missing one of those is dropped. Titles or links already
+// pending, published, or rejected are skipped, and the search keeps going.
+// Adult venues are dropped. Roundup titles are not saved. Nothing here
+// invents a date, a time, an age, a price, or a photo.
 
 const searchTimeoutMs = 6000;
 const pageTimeoutMs = 4000;
 const maxPageBytes = 400000;
 const maxListings = 30;
 const maxSearchPages = 15;
-const maxPagesOpened = 45;
+const maxPagesOpened = 60;
 const maxChildLinks = 30;
 const maxListingsPerPage = 15;
 const userAgent = "ZenGoPlayDrafts/1.0 (staff draft lookup of public pages)";
@@ -256,12 +255,134 @@ const agesFrom = (text) => {
       given: true,
     };
   }
+  const andUp = value.match(/\bages?\s*(\d{1,2})\s*(?:\+|and up|and older)\b/i);
+  if (andUp && Number(andUp[1]) <= 14) {
+    const minimum = Number(andUp[1]);
+    return {
+      minimumAgeMonths: minimum * 12,
+      maximumAgeMonths: null,
+      age: `Ages ${minimum} and up.`,
+      given: true,
+    };
+  }
   return {
     minimumAgeMonths: 0,
     maximumAgeMonths: null,
     age: "Ages were not on the page.",
     given: false,
   };
+};
+
+const childFriendlyText = (text) =>
+  /\b(child|children|kids?|family|families|youth|teen|preschool|toddler|baby|infant|story\s*time|storytime|playground|camp|camps|class|classes|lesson|lessons|puppet|zoo|aquarium|bounce|trampoline|gymnastics|junior|tots?|kindergarten|after[\s-]?school|little league|youth league)\b/i.test(
+    String(text || ""),
+  );
+
+const adultVenueText = (text) =>
+  /\b(night\s?club|nightclub|brewery|distillery|winery|cocktail|comedy club|burlesque|casino|21\+|adults only|civil war|cyclorama|speakeasy|strip club|tavern|wine bar|theatre|theater|gallery|opera|symphony|concert hall|music festival|theatre company|theater company)\b/i.test(
+    String(text || ""),
+  );
+
+const visibleText = (html) =>
+  String(html || "")
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ");
+
+const statedAgeText = (html) => {
+  const match = visibleText(html).match(
+    /\ball ages\b|\bages?\s+\d{1,2}(?:\s*(?:-|to|through)\s*\d{1,2}|\s*(?:\+|and up|and older))?/i,
+  );
+  return match ? match[0] : "";
+};
+
+const monthNumbers = {
+  january: 1,
+  jan: 1,
+  february: 2,
+  feb: 2,
+  march: 3,
+  mar: 3,
+  april: 4,
+  apr: 4,
+  may: 5,
+  june: 6,
+  jun: 6,
+  july: 7,
+  jul: 7,
+  august: 8,
+  aug: 8,
+  september: 9,
+  sep: 9,
+  sept: 9,
+  october: 10,
+  oct: 10,
+  november: 11,
+  nov: 11,
+  december: 12,
+  dec: 12,
+};
+
+const statedWhen = (html) => {
+  const text = visibleText(html);
+  let date = null;
+  const iso = text.match(/\b(20\d{2})-(\d{2})-(\d{2})\b/);
+  if (iso) date = `${iso[1]}-${iso[2]}-${iso[3]}`;
+  if (!date) {
+    const named = text.match(
+      /\b(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\s+(\d{1,2}),?\s+(20\d{2})\b/i,
+    );
+    const month = named ? monthNumbers[named[1].toLowerCase()] : 0;
+    const day = named ? Number(named[2]) : 0;
+    if (month && day >= 1 && day <= 31) {
+      date = `${named[3]}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+    }
+  }
+  let time = null;
+  const clock = text.match(/\b(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)\b/i);
+  if (clock) {
+    let hour = Number(clock[1]);
+    const minute = clock[2] || "00";
+    const afternoon = /^p/i.test(clock[3]);
+    if (hour >= 1 && hour <= 12 && Number(minute) < 60) {
+      if (afternoon && hour < 12) hour += 12;
+      if (!afternoon && hour === 12) hour = 0;
+      time = `${String(hour).padStart(2, "0")}:${minute}`;
+    }
+  }
+  return { date, time };
+};
+
+const statedPrice = (html) => {
+  const text = visibleText(html);
+  if (
+    /\b(?:free admission|free for (?:kids|children)|admission is free|tickets? are free)\b/i.test(
+      text,
+    )
+  ) {
+    return { known: true, amount: 0 };
+  }
+  const labeled =
+    text.match(
+      /\b(?:admission|tickets?|cost|price|fee)\s*(?:is|:)?\s*\$\s?(\d{1,4}(?:\.\d{2})?)/i,
+    ) ||
+    text.match(
+      /\$\s?(\d{1,4}(?:\.\d{2})?)\s*(?:per|\/)\s*(?:child|kid|person|ticket)/i,
+    );
+  if (!labeled) return { known: false, amount: null };
+  const amount = Number(labeled[1]);
+  if (!Number.isFinite(amount) || amount < 0)
+    return { known: false, amount: null };
+  return { known: true, amount };
+};
+
+const statedStreet = (html) => {
+  const text = visibleText(html);
+  const match = text.match(
+    /\b\d{1,6}\s+[A-Za-z0-9.'-][^,]{1,40}\s+(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Drive|Dr|Lane|Ln|Way|Parkway|Pkwy)\b\.?/i,
+  );
+  return match ? match[0].replace(/\s+/g, " ").trim() : "";
 };
 
 const dateParts = (value) => {
@@ -526,12 +647,15 @@ export const childPageLinks = (html, pageUrl) => {
       skipAnchor.test(text)
     )
       continue;
+    if (adultVenueText(text) && !childFriendlyText(text)) continue;
     const score =
-      (/\b(museum|zoo|park|garden|library|theater|theatre|festival|parade|aquarium|center|centre|show|concert|story|camp|class)\b/i.test(
+      (childFriendlyText(text) ? 4 : 0) +
+      (/\b(museum|zoo|park|playground|library|aquarium|camp|class|lesson|storytime|story time|sports|soccer|swim)\b/i.test(
         text,
       )
         ? 2
-        : 0) + (text.split(/\s+/).length >= 2 ? 1 : 0);
+        : 0) +
+      (text.split(/\s+/).length >= 2 ? 1 : 0);
     if (score > 0) ranked.push({ href, text, score });
   }
   ranked.sort((left, right) => right.score - left.score);
@@ -541,17 +665,26 @@ export const childPageLinks = (html, pageUrl) => {
 
 const searchPlace = (place) => {
   if (!place?.city) return place;
-  if (/\batlanta\b/i.test(place.city)) {
+  const city = place.city.replace(/^metro\s+/i, "").trim() || place.city;
+  const next =
+    city === place.city
+      ? place
+      : {
+          ...place,
+          city,
+          label: [city, place.stateName].filter(Boolean).join(", ") || city,
+        };
+  if (/\batlanta\b/i.test(next.city)) {
     return {
-      ...place,
+      ...next,
       city: "Atlanta",
-      stateName: place.stateName || "Georgia",
-      stateAbbr: place.stateAbbr || "GA",
+      stateName: next.stateName || "Georgia",
+      stateAbbr: next.stateAbbr || "GA",
       label: "Atlanta, Georgia",
       timezone: "America/New_York",
     };
   }
-  return place;
+  return next;
 };
 
 const mentionsCity = (item, place) => {
@@ -579,30 +712,32 @@ export const listingsFromHtml = (html, pageUrl, requestPlace) => {
   const imageUrl = publicUrl(metaContent(page, "og:image"), pageUrl);
   const timeTag = (page.match(/<time[^>]+datetime=["']([^"']+)["']/i) || [])[1];
   const start = dateParts(timeTag);
-  const ages = agesFrom(`${pageTitle} ${description}`);
+  const stated = statedWhen(page);
+  const ages = agesFrom(`${pageTitle} ${description} ${statedAgeText(page)}`);
   const priceText =
     metaContent(page, "product:price:amount") ||
     metaContent(page, "og:price:amount");
   const price = readPrice(priceText ? { price: priceText } : null);
+  const pagePrice = price.known ? price : statedPrice(page);
   return [
     listingShell({
       title: pageTitle,
-      kind: start.date ? "event" : "activity",
+      kind: start.date || stated.date ? "event" : "activity",
       categoryCode: categoryFor(`${pageTitle} ${description}`),
-      date: start.date,
-      startTime: start.time,
+      date: start.date || stated.date,
+      startTime: start.time || stated.time,
       endTime: null,
       ages,
       venue: "",
-      address: "",
+      address: statedStreet(page),
       city: requestPlace?.city || null,
       postalCode: null,
       imageUrl,
       pageUrl,
       timezone: requestPlace?.timezone,
-      ticketed: price.known && price.amount > 0,
-      priceKnown: price.known,
-      priceAmount: price.amount,
+      ticketed: pagePrice.known && pagePrice.amount > 0,
+      priceKnown: pagePrice.known,
+      priceAmount: pagePrice.amount,
     }),
   ].filter(Boolean);
 };
@@ -1222,36 +1357,250 @@ const mergeSpecific = (pages, places) => {
   return combined;
 };
 
-export const searchPublicDrafts = async (request) => {
+const categoryChoices = [
+  [
+    "SPORTS",
+    [
+      "sports",
+      "sport",
+      "soccer",
+      "swimming",
+      "swim",
+      "baseball",
+      "basketball",
+      "gymnastics",
+    ],
+    [
+      "youth sports classes camps and leagues for children",
+      "kids sports lessons and teams",
+    ],
+  ],
+  [
+    "EDUCATION",
+    ["education", "learning"],
+    ["kids educational classes and camps", "children's learning programs"],
+  ],
+  [
+    "ARTS_AND_CRAFTS",
+    ["arts and crafts", "arts", "crafts"],
+    ["kids art and crafts classes", "children's arts and crafts camps"],
+  ],
+  [
+    "MUSIC",
+    ["music", "choir", "piano"],
+    ["kids music classes and lessons", "children's music camps"],
+  ],
+  [
+    "RECREATION",
+    ["recreation", "playground", "zoo", "aquarium"],
+    [
+      "kids playgrounds and recreation programs",
+      "children's zoo aquarium and family recreation",
+    ],
+  ],
+  [
+    "READING_AND_LITERACY",
+    ["reading", "literacy", "storytime", "story time"],
+    [
+      "children's storytime and reading programs",
+      "kids library literacy events",
+    ],
+  ],
+  [
+    "STEM_AND_TECHNOLOGY",
+    ["stem", "science", "technology"],
+    ["kids STEM and science classes", "children's science programs and camps"],
+  ],
+];
+
+const wordHit = (text, word) => {
+  const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`\\b${escaped}\\b`, "i").test(String(text || ""));
+};
+
+const namedCategories = (request) => {
   const text = String(request || "");
-  let place = searchPlace(readPlace(text));
-  if (!place?.city && /\batlanta\b/i.test(text)) {
-    place = searchPlace({
-      city: "Atlanta",
-      stateName: "Georgia",
-      label: "Atlanta, Georgia",
-    });
-  }
-  if (!place?.city) return [];
-  const query = searchQuery(request, place);
-  try {
-    const [links, places] = await Promise.all([
-      duckLinks(query),
-      placeListings(place),
-    ]);
-    const seen = new Set();
-    const pages = await Promise.all(
-      links.map((link) => draftsFromPage(link, place, 0, seen)),
-    );
-    const localPages = pages.flat().filter((item) => mentionsCity(item, place));
-    const fromPlaces = places.filter((item) => mentionsCity(item, place));
-    const listings = uniqueListings(mergeSpecific(localPages, fromPlaces));
-    try {
-      return await addPlaceImages(listings);
-    } catch {
-      return listings;
+  const hits = [];
+  for (const [code, words] of categoryChoices) {
+    let index = -1;
+    for (const word of words) {
+      const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const found = text.search(new RegExp(`\\b${escaped}\\b`, "i"));
+      if (found >= 0 && (index < 0 || found < index)) index = found;
     }
+    if (index >= 0) hits.push({ code, index });
+  }
+  hits.sort((left, right) => left.index - right.index);
+  return hits.map((hit) => hit.code);
+};
+
+const queriesFor = (place, categories) => {
+  const where =
+    [place.city, place.stateName].filter(Boolean).join(" ") || place.city;
+  const phrases =
+    categories.length > 0
+      ? categories.flatMap(
+          (code) =>
+            (categoryChoices.find((choice) => choice[0] === code) || [])[2] ||
+            [],
+        )
+      : [
+          "child friendly activities and events",
+          "kids classes and camps",
+          "children's programs and family events",
+        ];
+  return phrases.map((phrase) => `${phrase} in ${where}`);
+};
+
+const matchedCategory = (item) => {
+  const text = `${item?.title || ""} ${item?.venue || ""} ${item?.summary || ""}`;
+  for (const [code, words] of categoryChoices) {
+    if (words.some((word) => wordHit(text, word))) return code;
+  }
+  return "";
+};
+
+const titleKey = (value) =>
+  String(value || "")
+    .trim()
+    .toLowerCase();
+
+const linkKey = (value) => {
+  const raw = String(value || "").trim();
+  if (!raw) return "";
+  try {
+    const parsed = new URL(raw);
+    parsed.hash = "";
+    const host = parsed.hostname.replace(/^www\./i, "").toLowerCase();
+    const path = parsed.pathname.replace(/\/$/, "");
+    return `${host}${path}${parsed.search}`.toLowerCase();
   } catch {
-    return [];
+    return raw.toLowerCase();
+  }
+};
+
+const blockIndex = (rows) => {
+  const titles = new Set();
+  const links = new Set();
+  for (const row of rows || []) {
+    const title = titleKey(row?.title || (typeof row === "string" ? row : ""));
+    const link = linkKey(row?.link || row?.registrationUrl || "");
+    if (title) titles.add(title);
+    if (link) links.add(link);
+  }
+  return { titles, links };
+};
+
+const alreadySaved = (item, blocked) => {
+  const title = titleKey(item?.title);
+  const link = linkKey(item?.registrationUrl);
+  return Boolean(
+    (title && blocked.titles.has(title)) || (link && blocked.links.has(link)),
+  );
+};
+
+const childListing = (item) => {
+  const text = `${item?.title || ""} ${item?.venue || ""} ${item?.summary || ""} ${item?.age || ""}`;
+  if (!item || isRoundupTitle(item.title)) return false;
+  if (adultVenueText(text) && !childFriendlyText(text)) return false;
+  if (childFriendlyText(text)) return true;
+  if (/all ages/i.test(item.age || "")) return false;
+  if (item.minimumAgeMonths === null || item.minimumAgeMonths === undefined)
+    return false;
+  if (item.maximumAgeMonths === null || item.maximumAgeMonths === undefined) {
+    return item.minimumAgeMonths <= 14 * 12;
+  }
+  return (
+    item.maximumAgeMonths <= 18 * 12 + 11 && item.minimumAgeMonths < 18 * 12
+  );
+};
+
+const remember = (item, blocked, seenTitles) => {
+  const title = titleKey(item.title);
+  const link = linkKey(item.registrationUrl);
+  if (title) {
+    seenTitles.add(title);
+    blocked.titles.add(title);
+  }
+  if (link) blocked.links.add(link);
+};
+
+const categoryForItem = (item, categories) => {
+  const found = matchedCategory(item);
+  if (found && (categories.length === 0 || categories.includes(found)))
+    return found;
+  if (!found && categories.length === 1) return categories[0];
+  return "";
+};
+
+const fieldReady = (item, place, blocked, seenTitles, categories) => {
+  if (!item || !mentionsCity(item, place) || !childListing(item)) return false;
+  const category = categoryForItem(item, categories);
+  if (!category) return false;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(item.date || ""))) return false;
+  if (!/^\d{2}:\d{2}$/.test(String(item.startTime || ""))) return false;
+  if (!String(item.age || "").trim() || /not on the page/i.test(item.age))
+    return false;
+  if (item.minimumAgeMonths === null || item.minimumAgeMonths === undefined)
+    return false;
+  if (
+    !/\d/.test(String(item.address || "")) ||
+    /not on the page|not in the request/i.test(item.address || "")
+  )
+    return false;
+  if (item.priceKnown !== true) return false;
+  if (!/^https?:\/\//i.test(item.registrationUrl || "")) return false;
+  if (alreadySaved(item, blocked) || seenTitles.has(titleKey(item.title)))
+    return false;
+  item.categoryCode = category;
+  item.kind = "event";
+  remember(item, blocked, seenTitles);
+  return true;
+};
+
+export const searchPublicDrafts = async (request, savedRows = []) => {
+  const place = searchPlace(readPlace(request));
+  if (!place?.city) return [];
+  const blocked = blockIndex(savedRows);
+  const seenTitles = new Set();
+  const seenLinks = new Set();
+  const ready = [];
+  const categories = namedCategories(request);
+  try {
+    for (const query of queriesFor(place, categories)) {
+      if (ready.length >= maxListings || seenLinks.size >= maxPagesOpened)
+        break;
+      const links = await duckLinks(query);
+      const pages = await Promise.all(
+        links.map((link) => draftsFromPage(link, place, 0, seenLinks)),
+      );
+      const batch = [];
+      for (const item of pages.flat()) {
+        if (ready.length + batch.length >= maxListings) break;
+        if (fieldReady(item, place, blocked, seenTitles, categories))
+          batch.push(item);
+      }
+      let pictured = batch;
+      try {
+        pictured = await addPlaceImages(batch);
+      } catch {
+        pictured = batch;
+      }
+      const confirmed = await Promise.all(
+        pictured.map(async (item) => {
+          if (!item?.imageUrl || !(await imageResponds(item.imageUrl)))
+            return null;
+          return item;
+        }),
+      );
+      for (const item of confirmed) {
+        if (!item || ready.length >= maxListings) continue;
+        ready.push(item);
+      }
+    }
+    return ready.slice(0, maxListings);
+  } catch (error) {
+    console.error("Staff draft search error:", error);
+    return ready;
   }
 };
