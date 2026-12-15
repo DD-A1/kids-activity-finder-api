@@ -882,62 +882,83 @@ activitiesRouter.post("/:id/image", async (req, res) => {
   }
 });
 
+const activityStaffColumns = `
+  ${activityColumns},
+  ${activityImageColumns},
+  (
+    SELECT c.category_code
+    FROM activity_category_links l
+    JOIN activity_categories c ON c.id = l.category_id
+    WHERE l.activity_id = activities.id
+    ORDER BY l.is_primary DESC, l.category_id
+    LIMIT 1
+  ) AS category_code,
+  (
+    SELECT c.category_name
+    FROM activity_category_links l
+    JOIN activity_categories c ON c.id = l.category_id
+    WHERE l.activity_id = activities.id
+    ORDER BY l.is_primary DESC, l.category_id
+    LIMIT 1
+  ) AS category_name,
+  (
+    SELECT to_char(s.session_date, 'YYYY-MM-DD')
+    FROM activity_sessions s
+    WHERE s.activity_id = activities.id
+    ORDER BY s.session_date NULLS LAST, s.id
+    LIMIT 1
+  ) AS session_date,
+  (
+    SELECT to_char(s.start_time, 'HH24:MI')
+    FROM activity_sessions s
+    WHERE s.activity_id = activities.id
+    ORDER BY s.session_date NULLS LAST, s.id
+    LIMIT 1
+  ) AS start_time,
+  (
+    SELECT to_char(s.end_time, 'HH24:MI')
+    FROM activity_sessions s
+    WHERE s.activity_id = activities.id
+    ORDER BY s.session_date NULLS LAST, s.id
+    LIMIT 1
+  ) AS end_time,
+  (
+    SELECT al.address_line_1
+    FROM activity_locations al
+    WHERE al.activity_id = activities.id
+    ORDER BY al.id
+    LIMIT 1
+  ) AS address_line_1,
+  (
+    SELECT al.location_notes
+    FROM activity_locations al
+    WHERE al.activity_id = activities.id
+    ORDER BY al.id
+    LIMIT 1
+  ) AS venue_name
+`;
+
+activitiesRouter.get("/live", requireRank("moderator"), async (req, res) => {
+  try {
+    const result = await db.query(
+      `SELECT ${activityStaffColumns}
+       FROM activities
+       WHERE UPPER(BTRIM(publication_status)) = 'PUBLISHED'
+       ORDER BY title, created_at`,
+    );
+    return res.json({ activities: result.rows.map(withListingImage) });
+  } catch (error) {
+    console.error("Published activity list for staff error:", error);
+    return res
+      .status(500)
+      .json({ error: "Unable to load published activities." });
+  }
+});
+
 activitiesRouter.get("/pending", requireRank("moderator"), async (req, res) => {
   try {
     const result = await db.query(
-      `SELECT ${activityColumns},
-              ${activityImageColumns},
-              (
-                SELECT c.category_code
-                FROM activity_category_links l
-                JOIN activity_categories c ON c.id = l.category_id
-                WHERE l.activity_id = activities.id
-                ORDER BY l.is_primary DESC, l.category_id
-                LIMIT 1
-              ) AS category_code,
-              (
-                SELECT c.category_name
-                FROM activity_category_links l
-                JOIN activity_categories c ON c.id = l.category_id
-                WHERE l.activity_id = activities.id
-                ORDER BY l.is_primary DESC, l.category_id
-                LIMIT 1
-              ) AS category_name,
-              (
-                SELECT to_char(s.session_date, 'YYYY-MM-DD')
-                FROM activity_sessions s
-                WHERE s.activity_id = activities.id
-                ORDER BY s.session_date NULLS LAST, s.id
-                LIMIT 1
-              ) AS session_date,
-              (
-                SELECT to_char(s.start_time, 'HH24:MI')
-                FROM activity_sessions s
-                WHERE s.activity_id = activities.id
-                ORDER BY s.session_date NULLS LAST, s.id
-                LIMIT 1
-              ) AS start_time,
-              (
-                SELECT to_char(s.end_time, 'HH24:MI')
-                FROM activity_sessions s
-                WHERE s.activity_id = activities.id
-                ORDER BY s.session_date NULLS LAST, s.id
-                LIMIT 1
-              ) AS end_time,
-              (
-                SELECT al.address_line_1
-                FROM activity_locations al
-                WHERE al.activity_id = activities.id
-                ORDER BY al.id
-                LIMIT 1
-              ) AS address_line_1,
-              (
-                SELECT al.location_notes
-                FROM activity_locations al
-                WHERE al.activity_id = activities.id
-                ORDER BY al.id
-                LIMIT 1
-              ) AS venue_name
+      `SELECT ${activityStaffColumns}
        FROM activities
        WHERE publication_status = 'PENDING_REVIEW'
        ORDER BY created_at`,
@@ -950,6 +971,37 @@ activitiesRouter.get("/pending", requireRank("moderator"), async (req, res) => {
       .json({ error: "Unable to load activities waiting for review." });
   }
 });
+
+activitiesRouter.patch(
+  "/:id/unpublish",
+  requireRank("moderator"),
+  async (req, res) => {
+    try {
+      const result = await db.query(
+        `UPDATE activities
+       SET publication_status = 'REJECTED',
+           published_at = NULL
+       WHERE id = $1::bigint
+         AND UPPER(BTRIM(publication_status)) = 'PUBLISHED'
+       RETURNING ${activityColumns}`,
+        [req.params.id],
+      );
+      if (result.rowCount === 0) {
+        return res
+          .status(404)
+          .json({ error: "Published activity was not found." });
+      }
+      return res.json({ activity: result.rows[0] });
+    } catch (error) {
+      console.error("Activity unpublish error:", error);
+      return res.status(500).json({
+        error:
+          error.message ||
+          "Unable to remove the activity from the public site.",
+      });
+    }
+  },
+);
 
 activitiesRouter.patch(
   "/:id/review",

@@ -661,8 +661,8 @@ eventsRouter.get("/live", requireRank("moderator"), async (req, res) => {
               ${eventImageColumn},
               ${eventCategoryColumns}
        FROM external_events
-       WHERE status = 'PUBLISHED'
-       ORDER BY event_date, created_at DESC`,
+       WHERE UPPER(BTRIM(status)) = 'PUBLISHED'
+       ORDER BY title, event_date, created_at DESC`,
     );
     return res.json({ events: result.rows.map(present) });
   } catch (error) {
@@ -778,7 +778,7 @@ eventsRouter.patch(
         `UPDATE external_events
        SET status = 'REJECTED'
        WHERE id = $1::bigint
-         AND status = 'PUBLISHED'
+         AND UPPER(BTRIM(status)) = 'PUBLISHED'
        RETURNING ${eventColumns}`,
         [eventId],
       );
