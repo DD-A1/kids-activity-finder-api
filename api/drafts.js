@@ -3,17 +3,14 @@ import express from "express";
 import { db } from "../db/client.js";
 import { authenticateToken } from "../middleware/authenticateToken.js";
 import { requireRank } from "./providers.js";
-import { draftCatalogLimit, selectNewDrafts } from "./draftCatalog.js";
+import { draftCatalogLimit } from "./draftCatalog.js";
 import { searchPublicDrafts } from "./draftSearch.js";
-import { searchGeminiDrafts } from "./geminiDrafts.js";
 
 // Staff drafts reuse the activity and event insert columns.
 // Activities stay publication_status PENDING_REVIEW.
 // Events stay status PENDING_REVIEW.
 // Nothing here publishes a listing or writes user_roles.
-// When process.env.GEMINI_API_KEY is set, the same request asks Gemini.
-// The public-page search always runs as well. Listings it finds are saved
-// even when Gemini is slow, empty, or errors. The key is not logged.
+// The staff search uses the public-page lookup only. Gemini is not called.
 
 export const draftsRouter = express.Router();
 draftsRouter.use(authenticateToken);
@@ -576,20 +573,10 @@ draftsRouter.post("/", requireRank("moderator"), async (req, res) => {
   } catch (error) {
     console.error("Saved listing lookup error:", error);
   }
-  const publicSearch = searchPublicDrafts(parsed.value, saved).catch(
-    (error) => {
-      console.error("Staff draft search error:", error);
-      return [];
-    },
-  );
-  const geminiSearch = searchGeminiDrafts(parsed.value, saved).catch(
-    (error) => {
-      console.error("Gemini draft search error:", error);
-      return [];
-    },
-  );
-  const [found, gemini] = await Promise.all([publicSearch, geminiSearch]);
-  const geminiRows = Array.isArray(gemini) ? gemini : [];
+  const found = await searchPublicDrafts(parsed.value, saved).catch((error) => {
+    console.error("Staff draft search error:", error);
+    return [];
+  });
   const seen = new Set();
   const addListing = (item) => {
     const title = String(item?.title || "")
@@ -604,19 +591,11 @@ draftsRouter.post("/", requireRank("moderator"), async (req, res) => {
     seen.add(key);
     picked.push(item);
   };
-  const titles = saved.map((row) => row.title);
-  for (const item of selectNewDrafts(geminiRows, titles).create.filter(
-    publishReady,
-  )) {
-    if (picked.length >= 30) break;
-    addListing(item);
-  }
-  if (picked.length > 0) source = "gemini";
   for (const item of Array.isArray(found) ? found : []) {
     if (picked.length >= 30) break;
     addListing(item);
   }
-  if (source === "none" && picked.length > 0) source = "web_search";
+  if (picked.length > 0) source = "web_search";
   if (picked.length === 0) {
     return res.json({
       source,

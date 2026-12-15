@@ -1,9 +1,8 @@
 import { isRoundupTitle, readPlace } from "./draftCatalog.js";
 
-// Staff search uses Gemini only when GEMINI_API_KEY is set on the server.
-// The key is read from process.env.GEMINI_API_KEY and is not written here.
-// A missing key returns null. An empty list means the call failed or no row
-// was usable. The drafts route then uses the public-page search.
+// The staff search does not call Gemini. A live call held the save until the
+// request failed. This stays off until a call can add listings without
+// blocking that save. The key is not read here.
 
 const maxListings = 30;
 const requestTimeoutMs = 25000;
@@ -600,7 +599,9 @@ const listingsFromResponse = async (response, request, savedRows) => {
   return { status: response.status, listings };
 };
 
-export const searchGeminiDrafts = async (request, savedRows = []) => {
+export const searchGeminiDrafts = async () => [];
+
+const searchGeminiDraftsLive = async (request, savedRows = []) => {
   const key = geminiKey();
   if (!key) return null;
 
