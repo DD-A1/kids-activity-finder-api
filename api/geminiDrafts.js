@@ -2,7 +2,8 @@ import { isRoundupTitle, readPlace } from "./draftCatalog.js";
 
 // Staff search uses Gemini only when GEMINI_API_KEY is set on the server.
 // The key is read from process.env.GEMINI_API_KEY and is not written here.
-// A missing key returns null so the existing public-page search still runs.
+// A missing key returns null. An empty list means the call failed or no row
+// was usable. The drafts route then uses the public-page search.
 
 const maxListings = 30;
 const requestTimeoutMs = 60000;
